@@ -16,3 +16,4 @@ indic_transliteration
 tqdm
 backoff
 tenacity
+markdown-it-py

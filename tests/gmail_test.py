@@ -96,3 +96,209 @@ def test_cli_send_dry_run_prepends_llm_attribution(tmp_path, monkeypatch, capsys
     assert rc == 0
     out = capsys.readouterr().out
     assert "Sent by Gemini 4 Hydrogen on behest of vishvAsa's prompt - {send update}\n\nUpdated svara dicts." in out
+
+
+def test_prepend_review_header_and_idempotency():
+    body = "उत्तरम् इदम्।"
+    res = gmail.prepend_review_header(body, confidence="HIGH", open_question="How is दन्धनम् derived?")
+    assert res == "**Confidence:** HIGH | **Open question:** How is दन्धनम् derived?\n\nउत्तरम् इदम्।"
+    assert gmail.prepend_review_header(res, confidence="HIGH", open_question="How is दन्धनम् derived?") == res
+    plain = gmail.prepend_review_header(body, confidence="HIGH", open_question="Q?", bold=False)
+    assert plain == "Confidence: HIGH | Open question: Q?\n\nउत्तरम् इदम्।"
+    assert gmail.prepend_review_header(body) == body
+
+
+def test_markdown_to_gmail_html_renders_large_font_and_bold():
+    md_body = (
+        "**Confidence:** HIGH | **Open question:** कथम्?\n\n"
+        "अत्र **पचाद्यच्** (`३.१.१३४`) इति ज्ञेयम्:\n\n"
+        "- **प्रथमः** पक्षः\n"
+        "- द्वितीयः *पक्षः*\n\n"
+        "> उद्धरणम्\n"
+    )
+    html = gmail.markdown_to_gmail_html(md_body)
+    assert "font-size: large;" in html
+    assert "<strong>Confidence:</strong>" in html
+    assert "<strong>पचाद्यच्</strong>" in html
+    assert "<em>पक्षः</em>" in html
+    assert "<ul " in html and "<blockquote " in html
+    assert "**" not in html
+
+    msg, payload = gmail.build_message_payload(
+        to="shabda-shAstram@googlegroups.com",
+        subject="Re: दन्धनम्",
+        body=md_body,
+        markdown_html=True,
+    )
+    assert msg.is_multipart()
+    raw_bytes = base64.urlsafe_b64decode(payload["raw"].encode("ascii"))
+    parsed = BytesParser(policy=policy.default).parsebytes(raw_bytes)
+    parts = {part.get_content_type(): part.get_content() for part in parsed.iter_parts()}
+    assert "text/plain" in parts and "text/html" in parts
+    assert "font-size: large;" in parts["text/html"]
+    assert "<strong>पचाद्यच्</strong>" in parts["text/html"]
+
+
+def test_extract_group_addresses_excludes_bvparishat_and_deduplicates():
+    msgs = [
+        {
+            "to": "bvparishat@googlegroups.com, shabda-shAstram@googlegroups.com",
+            "cc": '"Hindu-vidyA" <hindu-vidya@googlegroups.com>',
+        },
+        {
+            "to": "shabda-shastram@googlegroups.com, tantrollasah@googlegroups.com",
+            "cc": "someone@example.com",
+        },
+    ]
+    assert gmail.extract_group_addresses(msgs) == [
+        "shabda-shAstram@googlegroups.com",
+        "hindu-vidya@googlegroups.com",
+        "tantrollasah@googlegroups.com",
+    ]
+
+
+def test_pick_reply_parent_prefers_list_msg_over_later_private_reply():
+    msgs = [
+        {"message_id": "<m1@mail>", "to": "shabda-shAstram@googlegroups.com", "cc": "", "list_id": ""},
+        {"message_id": "<m2@mail>", "to": "private@example.com", "cc": "", "list_id": ""},
+    ]
+    parent, had_later = gmail.pick_reply_parent(msgs, preferred_recipient="shabda-shastram")
+    assert parent["message_id"] == "<m1@mail>"
+    assert had_later is True
+
+
+def test_call_with_backoff_retries_rate_limit():
+    attempts = []
+    sleeps = []
+
+    def flaky():
+        attempts.append(1)
+        if len(attempts) < 3:
+            raise RuntimeError("HttpError 429 rateLimitExceeded")
+        return "ok"
+
+    assert gmail.call_with_backoff(flaky, max_retries=4, base_backoff_seconds=5.0, sleep_fn=sleeps.append) == "ok"
+    assert sleeps == [5.0, 10.0]
+
+
+def test_send_manifest_dry_run_and_resumable_execute(tmp_path):
+    import json
+
+    draft1 = tmp_path / "D01.txt"
+    draft2 = tmp_path / "D02.txt"
+    draft1.write_text("Sent by Gemini 4 Neon on behest of vishvAsa's prompt - {test}\n\nAnswer 1", encoding="utf-8")
+    draft2.write_text("Sent by Gemini 4 Neon on behest of vishvAsa's prompt - {test}\n\nAnswer 2", encoding="utf-8")
+    manifest = {
+        "drafts": [
+            {
+                "id": "D01",
+                "to": "shabda-shAstram@googlegroups.com",
+                "other_groups": ["hindu-vidya@googlegroups.com", "bvparishat@googlegroups.com"],
+                "subject": "Re: प्रश्नः १",
+                "threadId": "thr-1",
+                "in_reply_to": "<p1@mail>",
+                "references": "<p1@mail>",
+                "body_file": str(draft1),
+                "rel": "2024/01/01/q1",
+            },
+            {
+                "id": "D02",
+                "to": "shabda-shAstram@googlegroups.com",
+                "other_groups": [],
+                "subject": "Re: प्रश्नः २",
+                "threadId": "thr-2",
+                "in_reply_to": "<p2@mail>",
+                "references": "<p2@mail>",
+                "body_file": str(draft2),
+                "rel": "2024/01/02/q2",
+            },
+        ]
+    }
+    mpath = tmp_path / "send_manifest.json"
+    mpath.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+
+    # 1. Dry-run with preserve-groups strips bvparishat
+    dry = gmail.send_manifest(mpath, execute=False, recipient_mode="preserve-groups")
+    assert [r["status"] for r in dry] == ["dry_run", "dry_run"]
+    assert dry[0]["cc"] == "hindu-vidya@googlegroups.com"
+    assert "bvparishat" not in str(dry[0]["cc"])
+
+    # 2. Live send with fake service + resumability
+    sent_payloads = []
+
+    class FakeSendCall:
+        def __init__(self, body):
+            self._body = body
+
+        def execute(self):
+            sent_payloads.append(self._body)
+            return {"id": f"msg-{len(sent_payloads)}", "threadId": self._body["threadId"]}
+
+    class FakeService:
+        def users(self):
+            return self
+
+        def messages(self):
+            return self
+
+        def send(self, userId, body):
+            assert userId == "me"
+            return FakeSendCall(body)
+
+    sleeps = []
+    log_path = tmp_path / "sent_log.json"
+    res1 = gmail.send_manifest(
+        mpath,
+        execute=True,
+        recipient_mode="preserve-groups",
+        only=["D01"],
+        sent_log_path=log_path,
+        service=FakeService(),
+        sleep_fn=sleeps.append,
+    )
+    assert len(res1) == 1 and res1[0]["status"] == "sent"
+    assert len(sent_payloads) == 1
+
+    # Re-run all: D01 is skipped as already_sent, only D02 is sent
+    res2 = gmail.send_manifest(
+        mpath,
+        execute=True,
+        recipient_mode="preserve-groups",
+        sent_log_path=log_path,
+        service=FakeService(),
+        sleep_fn=sleeps.append,
+    )
+    assert [r["status"] for r in res2] == ["already_sent", "sent"]
+    assert len(sent_payloads) == 2
+
+
+def test_cli_send_manifest_dry_run_needs_no_auth(tmp_path, capsys):
+    import json
+
+    draft = tmp_path / "D01.txt"
+    draft.write_text("Hello", encoding="utf-8")
+    mpath = tmp_path / "m.json"
+    mpath.write_text(
+        json.dumps(
+            {
+                "drafts": [
+                    {
+                        "id": "D01",
+                        "to": "shabda-shAstram@googlegroups.com",
+                        "other_groups": ["kalpa-prayoga@googlegroups.com"],
+                        "subject": "Re: test",
+                        "threadId": "thr-1",
+                        "in_reply_to": "<p1@mail>",
+                        "references": "<p1@mail>",
+                        "body_file": str(draft),
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc = gmail.main(["send-manifest", str(mpath), "--recipient-mode", "preserve-groups"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "[DRY_RUN 1/1] D01" in out
+    assert "kalpa-prayoga@googlegroups.com" in out
