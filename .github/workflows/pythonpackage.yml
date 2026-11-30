@@ -49,7 +49,7 @@ jobs:
         python -c "import curation_utils"
     - name: Test with pytest
       run: |
-        pip install pytest
+        pip install pytest google-api-python-client google-auth-oauthlib google-auth-httplib2 requests-oauthlib
         pytest
     - name: Upload package
       uses: pypa/gh-action-pypi-publish@release/v1

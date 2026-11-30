@@ -16,8 +16,6 @@ from typing import Callable, Iterable, Mapping, Sequence, TypeVar
 
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
-from google_auth_oauthlib.flow import InstalledAppFlow
-from googleapiclient.discovery import build
 
 DEFAULT_GOOGLE_KEY = os.path.expanduser(
     "~/gitland/vvasuki-git/sysconf/kunchikA/google/proofing/ocr_app_oauth.json"
@@ -85,6 +83,7 @@ def load_credentials(
     if not os.path.exists(key_path):
         raise FileNotFoundError(f"Google OAuth client-secrets file not found: {key_path}")
 
+    from google_auth_oauthlib.flow import InstalledAppFlow
     flow = InstalledAppFlow.from_client_secrets_file(key_path, req_scopes)
     creds = flow.run_local_server(port=0, timeout_seconds=oauth_timeout_seconds)
     _write_token_file(tok_path, creds)
@@ -104,6 +103,7 @@ def build_service(
         scopes=scopes,
         interactive=interactive,
     )
+    from googleapiclient.discovery import build
     return build("gmail", "v1", credentials=creds, cache_discovery=False)
 
 
