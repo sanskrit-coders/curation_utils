@@ -58,7 +58,7 @@ class Node(dict):
     keys = list(self.keys())
     for key in keys:
       import regex
-      key = regex.sub("\s+", " ", key)
+      key = regex.sub(r"\s+", " ", key)
       new_key = regularizer(key)
       self.rename_key(key=key, new_key=new_key)
       self[new_key].regularize_keys(regularizer=regularizer)

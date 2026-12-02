@@ -2,10 +2,6 @@ import logging
 import os
 import pprint
 
-import gspread
-import pandas
-from oauth2client.service_account import ServiceAccountCredentials
-
 # Remove all handlers associated with the root logger object.
 for handler in logging.root.handlers[:]:
     logging.root.removeHandler(handler)
@@ -26,6 +22,8 @@ def get_sheet(spreadhsheet_id, worksheet_name, google_key):
 
     :return: 
     """
+    import gspread
+    from oauth2client.service_account import ServiceAccountCredentials
     scopes = ['https://spreadsheets.google.com/feeds', 'https://www.googleapis.com/auth/drive']
     creds = ServiceAccountCredentials.from_json_keyfile_name(google_key, scopes)
 
@@ -39,6 +37,7 @@ def get_sheet(spreadhsheet_id, worksheet_name, google_key):
 class IndexSheet(object):
     def __init__(self, spreadhsheet_id, worksheet_name, google_key,
                  id_column):
+        import pandas
         self.data_sheet = get_sheet(spreadhsheet_id=spreadhsheet_id, worksheet_name=worksheet_name, google_key=google_key)
         self.id_column = id_column
         episode_sheet_values = self.data_sheet.get_all_values()

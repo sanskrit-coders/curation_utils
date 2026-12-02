@@ -8,7 +8,6 @@ import time
 from typing import Any, Mapping, Sequence
 
 import requests
-from requests_oauthlib import OAuth1Session
 
 from curation_utils.social._oauth import (
     build_authorize_url,
@@ -162,6 +161,7 @@ def build_session(
 
     oauth1_creds = _extract_oauth1_creds(load_json_cache(oauth1_json) if oauth1_json else section)
     if oauth1_creds:
+        from requests_oauthlib import OAuth1Session
         session = OAuth1Session(
             oauth1_creds["consumer_api_key"],
             client_secret=oauth1_creds["consumer_api_secret_key"],

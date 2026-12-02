@@ -3,8 +3,6 @@ import os
 import pprint
 from pathlib import Path
 
-import internetarchive
-
 for handler in logging.root.handlers[:]:
   logging.root.removeHandler(handler)
 logging.basicConfig(
@@ -25,6 +23,7 @@ class ArchiveItem(object):
     :param config_file_path:
     :param repo_base: In archive item, place each file in a folder mirroring its local location.
     """
+    import internetarchive
     self.repo_base = repo_base
     self.archive_id = archive_id
     self.archive_session = internetarchive.get_session(config_file=config_file_path)
@@ -66,6 +65,7 @@ class ArchiveItem(object):
     
     logging.info(f"Deleting {files_to_delete}")
     if not dry_run:
+      import internetarchive
       internetarchive.delete(self.archive_item.identifier, files=files_to_delete, cascade_delete=True, access_key=self.archive_session.access_key, secret_key=self.archive_session.secret_key)
 
   def delete_unaccounted_for_files(self, all_files_or_dir, dry_run=False):
@@ -88,6 +88,7 @@ class ArchiveItem(object):
       logging.info("************************* Deleting %s the below unaccounted for files: \n%s", self, pprint.pformat(
         false_original_item_file_names))
     if len(false_original_item_file_names) > 0 and not dry_run:
+      import internetarchive
       internetarchive.delete(self.archive_item.identifier, files=false_original_item_file_names, cascade_delete=True,
                              access_key=self.archive_session.access_key, secret_key=self.archive_session.secret_key)
 

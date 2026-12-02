@@ -1,4 +1,4 @@
-# This workflow will install Python dependencies, run tests and lint with a variety of Python versions
+# This workflow will install Python dependencies, lint, verify wheel packaging, and run tests
 # For more information see: https://help.github.com/actions/language-and-framework-guides/using-python-with-github-actions
 
 name: Python package
@@ -8,6 +8,7 @@ on:
     branches: [ master ]
   pull_request:
     branches: [ master ]
+  workflow_dispatch:
 
 jobs:
   build:
@@ -17,42 +18,52 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: [3.12]
-#         python-version: [3.5, 3.6, 3.7, 3.8]
+        python-version: ['3.12']
 
     steps:
-    - name: Inject slug/short variables
-      uses: rlespinasse/github-slug-action@v3.x
-    - uses: actions/checkout@master
+    - uses: actions/checkout@v7
     - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v1
+      uses: actions/setup-python@v7
       with:
         python-version: ${{ matrix.python-version }}
-    - name: Install dependencies
+        cache: 'pip'
+        cache-dependency-path: requirements.txt
+    - name: Install build and lint tools
       run: |
         python -m pip install --upgrade pip
-        python -m pip install google-auth
-#    - name: Lint with flake8
-#      run: |
-#        pip install flake8
-#        # stop the build if there are Python syntax errors or undefined names
-#        flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
-#        # exit-zero treats all errors as warnings. The GitHub editor is 127 chars wide
-#        flake8 . --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
+        pip install build twine ruff
+    - name: Lint critical syntax and undefined names
+      run: |
+        ruff check --select E9,F63,F7,F82 curation_utils tests
     - name: Build package
       run: |
-        python -m pip install .
-        pip install setuptools wheel twine
-        python setup.py bdist_wheel
-    - name: Build test
+        python -m build --wheel
+        twine check dist/*
+        python -m pip install dist/*.whl
+    - name: Build test (outside checkout)
+      working-directory: /tmp
       run: |
-        python -c "import curation_utils"
+        python -c "
+        import importlib, pathlib, pkgutil, curation_utils
+        pkg_dir = pathlib.Path(curation_utils.__file__).resolve().parent
+        assert 'site-packages' in str(pkg_dir), pkg_dir
+        count = 0
+        for info in pkgutil.walk_packages(curation_utils.__path__, curation_utils.__name__ + '.'):
+          importlib.import_module(info.name)
+          count += 1
+        print(f'Verified bare wheel install ({count} modules) at {pkg_dir}')
+        "
+    - name: Test bare wheel with pytest
+      run: |
+        pip install pytest
+        pytest tests/filehelper_test.py tests/gmail_test.py tests/scraping_test.py tests/optional_deps_test.py
     - name: Test with pytest
       run: |
-        pip install pytest google-api-python-client google-auth-oauthlib google-auth-httplib2 requests-oauthlib
+        # Extras-only deps used directly by tests/social_test.py or optional integrations:
+        pip install requests-oauthlib google-api-python-client google-auth-oauthlib google-auth-httplib2
         pytest
     - name: Upload package
       uses: pypa/gh-action-pypi-publish@release/v1
-      if: ${{ github.event_name != 'pull_request'}}
+      if: ${{ github.event_name != 'pull_request' }}
       with:
         skip-existing: true

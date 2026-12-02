@@ -316,6 +316,7 @@ def list_dirtree(rootdir):
       return '{0:.2f} MB'.format(B / MB)
     if GB <= B < TB:
       return '{0:.2f} GB'.format(B / GB)
+    return '{0:.2f} TB'.format(B / TB)
 
   try:
     contents = os.listdir(rootdir)
@@ -336,7 +337,7 @@ def list_dirtree(rootdir):
                key=itempath))
       else:
         fsize = os.path.getsize(itempath)
-        fsize = convert(fsize)
+        fsize = _convert_size(fsize)
         fstr = '[' + fsize + ']'
         all_data.append(dict(title=item + ' ' + fstr, key=itempath))
   return all_data

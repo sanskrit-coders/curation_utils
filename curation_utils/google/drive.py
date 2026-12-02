@@ -2,31 +2,8 @@ import io
 import logging
 import os
 import socket
-
-import socket
-
-# Force Python to use IPv4 socket connections only
-old_getaddrinfo = socket.getaddrinfo
-def new_getaddrinfo(*args, **kwargs):
-  responses = old_getaddrinfo(*args, **kwargs)
-  return [response for response in responses if response[0] == socket.AF_INET]
-
-socket.getaddrinfo = new_getaddrinfo
-
 import time
 from functools import lru_cache
-
-# Catch both socket/OS timeout errors and HTTP error responses
-from googleapiclient.discovery import build
-from googleapiclient.errors import HttpError
-from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
-from google.auth.transport.requests import Request
-from google.oauth2.credentials import Credentials
-from google_auth_oauthlib.flow import InstalledAppFlow
-from oauth2client.service_account import ServiceAccountCredentials
-
-# Set the default socket timeout to 10 minutes
-socket.setdefaulttimeout(600)
 
 # Remove existing handlers and set up logging
 for handler in logging.root.handlers[:]:
@@ -36,6 +13,26 @@ logging.basicConfig(
   format="%(levelname)s:%(asctime)s:%(module)s:%(lineno)d %(message)s"
 )
 logging.getLogger('oauth2client').setLevel(logging.INFO)
+
+_SOCKET_CONFIGURED = False
+
+
+def _configure_socket():
+  """Configure IPv4-only lookup and 10-minute default socket timeout once."""
+  global _SOCKET_CONFIGURED
+  if _SOCKET_CONFIGURED:
+    return
+  # Force Python to use IPv4 socket connections only
+  old_getaddrinfo = socket.getaddrinfo
+
+  def new_getaddrinfo(*args, **kwargs):
+    responses = old_getaddrinfo(*args, **kwargs)
+    return [response for response in responses if response[0] == socket.AF_INET]
+
+  socket.getaddrinfo = new_getaddrinfo
+  # Set the default socket timeout to 10 minutes
+  socket.setdefaulttimeout(600)
+  _SOCKET_CONFIGURED = True
 
 
 @lru_cache(2)
@@ -47,11 +44,16 @@ class DriveClient(object):
   def __init__(self,
                google_key='/home/vvasuki/gitland/vvasuki-git/sysconf/kunchikA/google/proofing/service_account_key.json', folder_key='0B1_QBT-hoqqVa0xDRHFmM2EzWUk'):
     """Interact with Google Drive via this client."""
+    _configure_socket()
+    from googleapiclient.discovery import build
     scopes = ['https://www.googleapis.com/auth/drive']
     if "service_account" in google_key:
+      from oauth2client.service_account import ServiceAccountCredentials
       creds = ServiceAccountCredentials.from_json_keyfile_name(google_key, scopes)
       logging.info(f"creds.service_account_email {creds.service_account_email}")
     else:
+      from google.auth.transport.requests import Request
+      from google.oauth2.credentials import Credentials
       token_file = os.path.join(os.path.dirname(google_key), "tokens.json")
       creds = None
       if os.path.exists(token_file):
@@ -60,6 +62,7 @@ class DriveClient(object):
         if creds and creds.expired and creds.refresh_token:
           creds.refresh(Request())
         else:
+          from google_auth_oauthlib.flow import InstalledAppFlow
           flow = InstalledAppFlow.from_client_secrets_file(google_key, scopes)
           creds = flow.run_local_server(port=0)
         with open(token_file, 'w') as token:
@@ -70,6 +73,8 @@ class DriveClient(object):
 
   def upload(self, local_file_path, mime='application/vnd.google-apps.document', max_retries=2):
     """Uploads a file to Google Drive with retries covering network socket timeouts."""
+    from googleapiclient.errors import HttpError
+    from googleapiclient.http import MediaFileUpload
     logging.info(f"Uploading {local_file_path} to folder {self.folder_key}")
 
     # Define retryable exceptions (Socket/OS level + Google HTTP level)
@@ -111,6 +116,7 @@ class DriveClient(object):
 
   def download_text(self, local_file_path, file_id, mime_type="text/markdown", max_retries=5):
     """Downloads exported text with chunk retry support."""
+    from googleapiclient.http import MediaIoBaseDownload
     logging.info("Downloading file ID %s to %s", file_id, local_file_path)
 
     request = self.service.files().export_media(fileId=file_id, mimeType=mime_type)
@@ -127,6 +133,7 @@ class DriveClient(object):
     logging.info("Done downloading %s", local_file_path)
 
   def delete_file(self, file_id, max_retries=3):
+    from googleapiclient.errors import HttpError
     logging.info("Deleting file ID %s", str(file_id))
     for attempt in range(1, max_retries + 1):
       try:

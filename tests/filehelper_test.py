@@ -36,3 +36,12 @@ def test_get_storage_name_mixed_german_and_devanagari():
         source_script=sanscript.DEVANAGARI,
         max_length=80,
     ) == "Die_wichtigste_Literatur_zum_Kathaka"
+
+
+def test_list_dirtree(tmp_path):
+    (tmp_path / "sub").mkdir()
+    sample = tmp_path / "sample.txt"
+    sample.write_text("abc", encoding="utf-8")
+    entries = {entry["title"]: entry for entry in file_helper.list_dirtree(str(tmp_path))}
+    assert entries["sub"]["folder"] is True
+    assert "sample.txt [" in " ".join(entries.keys())

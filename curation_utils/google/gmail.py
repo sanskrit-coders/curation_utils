@@ -12,10 +12,10 @@ from pathlib import Path
 import re
 import sys
 import time
-from typing import Callable, Iterable, Mapping, Sequence, TypeVar
+from typing import TYPE_CHECKING, Callable, Iterable, Mapping, Sequence, TypeVar
 
-from google.auth.transport.requests import Request
-from google.oauth2.credentials import Credentials
+if TYPE_CHECKING:
+    from google.oauth2.credentials import Credentials
 
 DEFAULT_GOOGLE_KEY = os.path.expanduser(
     "~/gitland/vvasuki-git/sysconf/kunchikA/google/proofing/ocr_app_oauth.json"
@@ -58,6 +58,9 @@ def load_credentials(
     oauth_timeout_seconds: int | None = 120,
 ) -> Credentials:
     """Load, refresh, or interactively authorize Gmail OAuth credentials."""
+    from google.auth.transport.requests import Request
+    from google.oauth2.credentials import Credentials
+
     key_path = os.path.expanduser(str(google_key or default_google_key()))
     tok_path = os.path.expanduser(str(token_file or default_token_file(key_path)))
     req_scopes = list(scopes)

@@ -2,15 +2,12 @@
 import json
 import logging
 import os
-# google.oauth2 package is completely different from oauth2client
-from google.oauth2 import service_account
-from google.oauth2.credentials import Credentials
-from google_auth_oauthlib.flow import InstalledAppFlow
 
 
 
 def perform_oauth(client_secrets_file, scopes, token_file_path=None):
     """Do interactive oauth."""
+    from google_auth_oauthlib.flow import InstalledAppFlow
     flow = InstalledAppFlow.from_client_secrets_file(client_secrets_file, scopes)
     credentials = flow.run_console()
     creds_data = {
@@ -35,6 +32,8 @@ def get_credentials_from_token_file_path(token_file_path):
     """
     credentials = None
     if os.path.exists(token_file_path):
+        # google.oauth2 package is completely different from oauth2client
+        from google.oauth2.credentials import Credentials
         with open(token_file_path) as f:
             creds_data = json.load(f)
             credentials = Credentials('access_token',
@@ -59,6 +58,7 @@ def get_credentials(service_account_file=None, token_file_path=None, client_secr
     """
     credentials = None
     if service_account_file is not None and os.path.exists(service_account_file):
+        from google.oauth2 import service_account
         unscoped_credentials = service_account.Credentials.from_service_account_file(service_account_file)
         credentials = unscoped_credentials.with_scopes(scopes)
     else:
