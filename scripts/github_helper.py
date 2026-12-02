@@ -1,0 +1,1131 @@
+#!/usr/bin/env python3
+"""Helpers for managing and pushing website and curation Git/GitHub repositories."""
+
+from __future__ import annotations
+
+import argparse
+import itertools
+import logging
+import os
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Iterable
+
+GIT_BASE = "/home/vvasuki/gitland"
+MAX_FILE_SIZE_BYTES = 99 * 1024 * 1024
+
+DEFAULT_EXCLUDE_NAMES = frozenset({
+  "__pycache__",
+  ".pytest_cache",
+  ".mypy_cache",
+  ".ruff_cache",
+  ".DS_Store",
+  "Thumbs.db",
+})
+DEFAULT_EXCLUDE_SUFFIXES = frozenset({".pyc", ".pyo"})
+
+# Local directory names under GIT_BASE when different from GitHub org name.
+LOCAL_GROUP_DIRS = {
+  "subhAshita": "subhashita",
+}
+# GitHub org names when different from local directory name under GIT_BASE.
+GITHUB_ORGS = {
+  "vvasuki-git": "vvasuki",
+}
+
+website_repos = {
+  "become-hindu": ["become-hindu.github.io"],
+  "hindutva": ["hindutva.github.io", "mantra-manuals"],
+  "indic-dict": ["indic-dict.github.io"],
+  "jyotisham": ["jyotisham.github.io"],
+  "sanskrit": ["sanskrit.github.io"],
+  "sanskrit-coders": ["sanskrit-coders.github.io"],
+  "subhAshita": ["subhAShita.github.io"],
+  "vishvAsa": [
+    "AgamaH",
+    "AgamaH_brAhmaH",
+    "AgamaH_shaivaH",
+    "AgamaH_vaiShNavaH",
+    "agnirahas.bitbucket.org",
+    "bhAShAntaram",
+    "devaH",
+    "dyugangaa",
+    "dyumatsyAH",
+    "english",
+    "gItam_vaiShNavam",
+    "image-pub",
+    "jyotiSham",
+    "kalpAntaram",
+    "kannaDa",
+    "kAvyam",
+    "mAdhvam",
+    "mahAbhAratam",
+    "mImAMsA",
+    "notes",
+    "pALi",
+    "purANam",
+    "purANam_vaiShNavam",
+    "rahaShTippanyaH",
+    "rAmAnujIyam",
+    "rAmAyaNam",
+    "sanskrit",
+    "tipiTaka",
+    "vedAH",
+    "vedAH_Rk",
+    "vedAH_sAma",
+    "vedAH_yajuH",
+    "vishvAsa.github.io",
+  ],
+  "vvasuki-git": ["vvasuki.github.io"],
+  "xetram": ["xetram.github.io"],
+}
+
+reg_repos = {
+  "sanskrit-coders": [
+    "airaavata",
+    "audio_curation",
+    "audio_utils",
+    "autokey-scripts_sa",
+    "chandas",
+    "curation_utils",
+    "db-interface",
+    "diff_san",
+    "doc_curation",
+    "rss-feeds",
+    "sanskrit_data",
+    "video_curation",
+  ],
+  "sanskrit": [
+    "ashtadhyayi_com_transforms",
+    "raw_etexts",
+    "raw_etexts_english",
+    "raw_etexts_private",
+    "sanskrit-documents-dump",
+    "telugu-texts",
+  ],
+  "jyotisham": ["jyotisha"],
+  "subhAshita": [
+    "app_pratimAlA",
+    "app_pratimAlA_scala",
+    "sanskrit-couchdb",
+    "subhaashita_py",
+  ],
+  "indic-dict": [
+    "stardict-sanskrit", "stardict-tibetan", "stardict-test", "stardict-index",
+    "stardict-english", "stardict-sanskrit-vyAkaraNa", "stardict-sanskrit-kAvya",
+    "stardict-hindi", "stardict-dictionary-updater", "stardict-sanskrit-student",
+    "stardict-telugu", "stardict-malayalam", "stardict-pali", "stardict-ayurveda",
+    "stardict-marathi", "stardict-tamil", "stardict-gujarati", "stardict-oriya",
+    "stardict-bengali", "stardict-assamese", "stardict-panjabi", "stardict-sinhala",
+    "stardict-prakrit", "stardict-kashmiri", "stardict-kannada", "stardict-divehi",
+    "stardict-nepali", "stardict-urdu", "stardict-indic-update-aur", "StarDict-1",
+    "SanskritDictionariesInstaller", "stardict", "jstardict", "sanDict", "pystardict",
+    "dict-tools", "dict-curation", "dsal-scraper", "osx-sanskrit",
+  ],
+  "indic-transliteration": [
+    "indic_transliteration_py",
+    "indic_transliteration_scala",
+    "m17n-db-indic",
+    "sanscript.js",
+    "sanskrit-fonts",
+  ],
+  "vvasuki-git": [
+    "buildings", "furniture", "health", "html-to-markdown", "jananANu",
+    "misc-c", "misc-perl", "misc-python", "misc-scala", "rahah",
+    "rahah-rare", "step-install-packages", "sysconf", "vlc-addons",
+  ],
+  "hindu-comm": [
+    "bvparishat", "mags", "mail_stream_advaita-l",
+    "mail_stream_indology", "samskrita", "weblogs",
+  ],
+  "ambuda-org": ["vidyullekha", "vidyut"],
+}
+
+
+def _configure_logging() -> None:
+  if not logging.root.handlers:
+    logging.basicConfig(
+      level=logging.INFO,
+      format="%(levelname)s:%(asctime)s:%(module)s:%(lineno)d %(message)s",
+    )
+
+
+def _git_env() -> dict[str, str]:
+  env = os.environ.copy()
+  env["GIT_TERMINAL_PROMPT"] = "0"
+  return env
+
+
+def _run_git(
+  repo_path: str | os.PathLike,
+  args: list[str],
+  check: bool = False,
+) -> subprocess.CompletedProcess:
+  cmd = ["git", "-C", os.fspath(repo_path), *args]
+  result = subprocess.run(
+    cmd,
+    capture_output=True,
+    text=True,
+    check=False,
+    env=_git_env(),
+  )
+  if result.returncode != 0 and check:
+    raise subprocess.CalledProcessError(
+      result.returncode, cmd, output=result.stdout, stderr=result.stderr
+    )
+  return result
+
+
+def _run_git_with_pathspec(
+  repo_path: str | os.PathLike,
+  args: list[str],
+  paths: list[str],
+) -> subprocess.CompletedProcess:
+  cmd = ["git", "-C", os.fspath(repo_path), *args, "--pathspec-from-file=-", "--pathspec-file-nul"]
+  payload = ("\0".join(paths) + "\0").encode("utf-8", errors="surrogateescape")
+  return subprocess.run(
+    cmd,
+    input=payload,
+    capture_output=True,
+    check=False,
+    env=_git_env(),
+  )
+
+
+def run_command(command, check=False, cwd=None, shell=True):
+  """Run a command and return stripped stdout."""
+  result = subprocess.run(
+    command,
+    shell=shell,
+    capture_output=True,
+    text=True,
+    check=check,
+    cwd=cwd,
+    env=_git_env(),
+  )
+  logging.debug("%s\nfrom %s", result.returncode, command)
+  if result.returncode != 0:
+    logging.error("Command failed (%s): %s\n%s", result.returncode, command, result.stderr.strip())
+  return result.stdout.strip()
+
+
+def _is_git_repo_root(path: str | os.PathLike) -> bool:
+  return os.path.isdir(path) and os.path.exists(os.path.join(path, ".git"))
+
+
+def _is_ignored_junk(rel_path: str) -> bool:
+  parts = Path(rel_path.rstrip("/")).parts
+  if any(part in DEFAULT_EXCLUDE_NAMES for part in parts):
+    return True
+  suffix = Path(rel_path.rstrip("/")).suffix
+  return suffix in DEFAULT_EXCLUDE_SUFFIXES
+
+
+def _parse_porcelain_z(raw: bytes) -> list[tuple[str, str, str | None]]:
+  """Parse ``git status --porcelain=v1 -z`` bytes into ``(xy, path, orig_path)``."""
+  if not raw:
+    return []
+  tokens = raw.decode("utf-8", errors="surrogateescape").split("\0")
+  entries: list[tuple[str, str, str | None]] = []
+  idx = 0
+  while idx < len(tokens):
+    token = tokens[idx]
+    if not token:
+      idx += 1
+      continue
+    if len(token) < 4:
+      idx += 1
+      continue
+    xy = token[:2]
+    path = token[3:]
+    orig_path = None
+    if xy[0] in ("R", "C") or xy[1] in ("R", "C"):
+      if idx + 1 < len(tokens):
+        orig_path = tokens[idx + 1]
+        idx += 2
+      else:
+        idx += 1
+    else:
+      idx += 1
+    entries.append((xy, path, orig_path))
+  return entries
+
+
+def _get_git_status_entries(
+  repo_path: str | os.PathLike,
+  ignore_submodules_dirty: bool = True,
+) -> list[tuple[str, str, str | None]]:
+  args = ["status", "--porcelain=v1", "-z", "-uall"]
+  if ignore_submodules_dirty:
+    args.append("--ignore-submodules=dirty")
+  proc = subprocess.run(
+    ["git", "-C", os.fspath(repo_path), *args],
+    capture_output=True,
+    check=True,
+    env=_git_env(),
+  )
+  return _parse_porcelain_z(proc.stdout)
+
+
+def _get_submodule_paths(repo_path: str | os.PathLike) -> set[str]:
+  res = _run_git(repo_path, ["ls-files", "--stage"])
+  submodules: set[str] = set()
+  if res.returncode != 0:
+    return submodules
+  for line in res.stdout.splitlines():
+    # Format: "<mode> <sha> <stage>\t<path>"
+    if not line.startswith("160000 "):
+      continue
+    _, _, path = line.partition("\t")
+    if path:
+      submodules.add(path)
+  return submodules
+
+
+def _get_branch_and_remote(repo_path: str | os.PathLike) -> tuple[str | None, str | None, str | None]:
+  """Return ``(branch, remote, upstream_ref)``; ``branch`` is None if detached."""
+  br = _run_git(repo_path, ["rev-parse", "--abbrev-ref", "HEAD"])
+  if br.returncode != 0:
+    return None, None, None
+  branch = br.stdout.strip()
+  if not branch or branch == "HEAD":
+    return None, None, None
+
+  up = _run_git(repo_path, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+  upstream = up.stdout.strip() if up.returncode == 0 and up.stdout.strip() else None
+
+  rem = _run_git(repo_path, ["config", f"branch.{branch}.remote"])
+  remote = rem.stdout.strip() if rem.returncode == 0 and rem.stdout.strip() else None
+  if not remote and upstream and "/" in upstream:
+    remote = upstream.split("/", 1)[0]
+  if not remote:
+    remotes = _run_git(repo_path, ["remote"]).stdout.splitlines()
+    remote = "origin" if "origin" in remotes else (remotes[0] if remotes else None)
+
+  return branch, remote, upstream
+
+
+def _get_ahead_behind(repo_path: str | os.PathLike, target_ref: str) -> tuple[int, int] | None:
+  res = _run_git(repo_path, ["rev-list", "--left-right", "--count", f"HEAD...{target_ref}"])
+  if res.returncode != 0 or not res.stdout.strip():
+    return None
+  parts = res.stdout.strip().split()
+  if len(parts) != 2:
+    return None
+  return int(parts[0]), int(parts[1])
+
+
+def _get_remote_default_ref(repo_path: str | os.PathLike, remote: str, branch: str) -> str | None:
+  ref = f"{remote}/{branch}"
+  res = _run_git(repo_path, ["rev-parse", "--verify", "--quiet", ref])
+  if res.returncode == 0:
+    return ref
+  return None
+
+
+@dataclass
+class RepoSyncResult:
+  repo_path: str
+  branch: str | None = None
+  status: str = "clean"  # clean | updated | dry_run | skipped | conflict | error
+  committed_files: list[str] = field(default_factory=list)
+  pushed: bool = False
+  rebased: bool = False
+  fast_forwarded: bool = False
+  ahead_before: int = 0
+  behind_before: int = 0
+  ahead_after: int = 0
+  behind_after: int = 0
+  warnings: list[str] = field(default_factory=list)
+  error: str | None = None
+
+
+def get_local_repo_path(group: str, repo: str, git_base: str = GIT_BASE) -> str:
+  local_group = LOCAL_GROUP_DIRS.get(group, group)
+  full_path = os.path.join(git_base, local_group, repo)
+  if group == "indic-dict" and repo.startswith("stardict-") and repo != "stardict-dictionary-updater":
+    nested = os.path.join(git_base, "indic-dict", "stardict", repo)
+    if os.path.exists(nested) or not os.path.exists(full_path):
+      return nested
+  return full_path
+
+
+def get_website_repo_paths(
+  git_base: str = GIT_BASE,
+  groups: Iterable[str] | None = None,
+  repos: Iterable[str] | None = None,
+  include_vishvasa_scan: bool = True,
+) -> list[str]:
+  """Resolve existing local website repository paths in deterministic order."""
+  group_filter = {LOCAL_GROUP_DIRS.get(g, g) for g in groups} if groups else None
+  raw_repo_filters = list(repos) if repos else None
+
+  candidates: list[tuple[str, str, str]] = []
+  seen_paths: set[str] = set()
+
+  def _add_candidate(group: str, repo: str, path: str) -> None:
+    real = os.path.realpath(path)
+    if real in seen_paths or not _is_git_repo_root(path):
+      return
+    seen_paths.add(real)
+    candidates.append((group, repo, path))
+
+  # If explicit filesystem paths were passed in --repos, accept them directly.
+  if raw_repo_filters:
+    for item in raw_repo_filters:
+      if os.path.sep in item and _is_git_repo_root(item):
+        parent = os.path.basename(os.path.dirname(os.path.abspath(item)))
+        _add_candidate(parent, os.path.basename(os.path.abspath(item)), os.path.abspath(item))
+
+  for group, repo_list in website_repos.items():
+    local_group = LOCAL_GROUP_DIRS.get(group, group)
+    if group_filter and local_group not in group_filter and group not in group_filter:
+      continue
+    for repo in repo_list:
+      path = get_local_repo_path(group, repo, git_base=git_base)
+      _add_candidate(local_group, repo, path)
+
+  if include_vishvasa_scan:
+    vishvasa_dir = os.path.join(git_base, "vishvAsa")
+    if os.path.isdir(vishvasa_dir) and (not group_filter or "vishvAsa" in group_filter):
+      for entry in sorted(os.listdir(vishvasa_dir)):
+        path = os.path.join(vishvasa_dir, entry)
+        _add_candidate("vishvAsa", entry, path)
+
+  if raw_repo_filters:
+    filter_set = set(raw_repo_filters)
+    filtered: list[str] = []
+    for group, repo, path in candidates:
+      rel = f"{group}/{repo}"
+      if repo in filter_set or rel in filter_set or os.path.abspath(path) in {os.path.abspath(x) for x in filter_set}:
+        filtered.append(path)
+    return filtered
+
+  return [path for _, _, path in candidates]
+
+
+def _default_commit_message(repo_path: str, role: str | None = None) -> str:
+  if role == "static":
+    return "Update static files"
+  if role == "content":
+    return "Update content"
+  return f"Update {os.path.basename(os.path.abspath(repo_path))}"
+
+
+def commit_and_push_repo(
+  repo_path: str,
+  commit_message: str | None = None,
+  role: str | None = None,
+  dry_run: bool = False,
+  fetch: bool = True,
+  rebase_if_behind: bool = True,
+  one_by_one: bool = False,
+  skip_untracked: bool = False,
+  blocked_submodules: set[str] | None = None,
+) -> RepoSyncResult:
+  """Stage safe changes, commit, sync with remote, and push a single git repository."""
+  res = RepoSyncResult(repo_path=os.path.abspath(repo_path))
+  if not _is_git_repo_root(repo_path):
+    res.status = "error"
+    res.error = "Not a git repository root"
+    return res
+
+  branch, remote, upstream = _get_branch_and_remote(repo_path)
+  res.branch = branch
+  if not branch:
+    res.status = "error"
+    res.error = "Detached HEAD (refusing to commit/push)"
+    return res
+
+  if not remote:
+    res.status = "error"
+    res.error = f"No git remote configured for branch '{branch}'"
+    return res
+
+  entries = _get_git_status_entries(repo_path, ignore_submodules_dirty=True)
+  submodule_paths = _get_submodule_paths(repo_path)
+  blocked_submodules = blocked_submodules or set()
+
+  to_stage: list[str] = []
+  has_unmerged = False
+  has_ad_entries = False
+  has_unstaged_or_staged_non_submodule = False
+
+  for xy, path, orig_path in entries:
+    if "U" in xy or xy in ("AA", "DD"):
+      has_unmerged = True
+      res.error = f"Unmerged conflict entry: {xy} {path}"
+      continue
+    if xy == "AD":
+      has_ad_entries = True
+      res.warnings.append(f"Stale AD index entry detected: {path}")
+
+    if path in submodule_paths:
+      if path in blocked_submodules:
+        res.warnings.append(f"Skipping submodule gitlink '{path}' (submodule not clean/pushed)")
+        continue
+      to_stage.append(path)
+      has_unstaged_or_staged_non_submodule = True
+      continue
+
+    if xy == "??":
+      if skip_untracked:
+        res.warnings.append(f"Skipping untracked path (--skip-untracked): {path}")
+        continue
+      if _is_ignored_junk(path):
+        res.warnings.append(f"Skipping ignored cache/junk path: {path}")
+        continue
+
+    full_item = os.path.join(repo_path, path)
+    if os.path.isfile(full_item) and not os.path.islink(full_item):
+      if os.path.getsize(full_item) > MAX_FILE_SIZE_BYTES:
+        res.warnings.append(f"Skipping oversized file (>99 MB): {path}")
+        continue
+
+    to_stage.append(path)
+    if orig_path:
+      to_stage.append(orig_path)
+    if xy != "??":
+      has_unstaged_or_staged_non_submodule = True
+
+  if has_unmerged:
+    res.status = "conflict"
+    return res
+
+  if fetch:
+    fetch_res = _run_git(repo_path, ["fetch", remote])
+    if fetch_res.returncode != 0:
+      res.status = "error"
+      res.error = f"git fetch {remote} failed: {fetch_res.stderr.strip()}"
+      return res
+
+  target_ref = upstream or _get_remote_default_ref(repo_path, remote, branch)
+  if target_ref:
+    counts = _get_ahead_behind(repo_path, target_ref)
+    if counts:
+      res.ahead_before, res.behind_before = counts
+  else:
+    res.warnings.append(f"No upstream branch for '{branch}'; will push with -u {remote} {branch}")
+
+  if dry_run:
+    res.committed_files = to_stage
+    res.ahead_after = res.ahead_before + (1 if to_stage else 0)
+    res.behind_after = res.behind_before
+    if to_stage or res.ahead_before > 0 or res.behind_before > 0 or target_ref is None:
+      res.status = "dry_run"
+    else:
+      res.status = "clean"
+    return res
+
+  if to_stage:
+    # Stage only selected paths (never sweeping excluded __pycache__ or blocked submodules).
+    add_res = _run_git_with_pathspec(repo_path, ["add", "-A"], to_stage)
+    if add_res.returncode != 0:
+      res.status = "error"
+      res.error = f"git add failed: {add_res.stderr.decode('utf-8', errors='replace').strip()}"
+      return res
+
+    # Verify something is actually staged (e.g., if only skipped AD or unchanged).
+    diff_staged = _run_git(repo_path, ["diff", "--cached", "--quiet"])
+    if diff_staged.returncode == 1:
+      msg = commit_message or _default_commit_message(repo_path, role=role)
+      commit_res = _run_git_with_pathspec(repo_path, ["commit", "--only", "-m", msg], to_stage)
+      if commit_res.returncode != 0:
+        stderr_txt = commit_res.stderr.decode("utf-8", errors="replace").strip()
+        stdout_txt = commit_res.stdout.decode("utf-8", errors="replace").strip()
+        res.status = "error"
+        res.error = f"git commit failed: {stderr_txt or stdout_txt}"
+        return res
+      res.committed_files = to_stage
+
+  # Re-check cleanliness before any fast-forward/rebase (never use --autostash).
+  remaining = _get_git_status_entries(repo_path, ignore_submodules_dirty=True)
+  dirty_tracked_or_ad = [
+    (xy, p) for xy, p, _ in remaining
+    if xy != "??" and p not in blocked_submodules
+  ]
+  if target_ref:
+    counts = _get_ahead_behind(repo_path, target_ref)
+    if counts:
+      ahead, behind = counts
+    else:
+      ahead, behind = 0, 0
+
+    if behind > 0:
+      if dirty_tracked_or_ad or has_ad_entries:
+        res.status = "error"
+        res.error = (
+          f"Branch is behind {target_ref} by {behind} commit(s) and working tree/index has "
+          f"uncommitted entries ({len(dirty_tracked_or_ad)}); refusing unsafe rebase"
+        )
+        return res
+      if ahead == 0:
+        ff_res = _run_git(repo_path, ["merge", "--ff-only", target_ref])
+        if ff_res.returncode != 0:
+          res.status = "error"
+          res.error = f"git merge --ff-only {target_ref} failed: {ff_res.stderr.strip()}"
+          return res
+        res.fast_forwarded = True
+      elif rebase_if_behind:
+        rb_res = _run_git(repo_path, ["rebase", target_ref])
+        if rb_res.returncode != 0:
+          _run_git(repo_path, ["rebase", "--abort"])
+          res.status = "conflict"
+          res.error = f"git rebase {target_ref} failed (aborted): {rb_res.stderr.strip() or rb_res.stdout.strip()}"
+          return res
+        res.rebased = True
+      else:
+        res.status = "error"
+        res.error = f"Branch diverged from {target_ref} (ahead {ahead}, behind {behind}) and --no-rebase was set"
+        return res
+
+    counts_after = _get_ahead_behind(repo_path, target_ref)
+    ahead = counts_after[0] if counts_after else 0
+    behind = counts_after[1] if counts_after else 0
+  else:
+    ahead, behind = 1, 0
+
+  if ahead > 0 or target_ref is None:
+    if one_by_one and target_ref is not None:
+      ok = push_commits_one_by_one(
+        repo_path=repo_path,
+        remote_name=remote,
+        branch_name=branch,
+        dry_run=False,
+        no_confirm=True,
+      )
+      if not ok:
+        res.status = "error"
+        res.error = "push_commits_one_by_one failed"
+        return res
+    else:
+      push_args = ["push"]
+      if target_ref is None:
+        push_args.extend(["-u", remote, branch])
+      else:
+        push_args.extend([remote, branch])
+      push_res = _run_git(repo_path, push_args)
+      if push_res.returncode != 0:
+        res.status = "error"
+        res.error = f"git push failed: {push_res.stderr.strip()}"
+        return res
+    res.pushed = True
+
+  if target_ref:
+    final_counts = _get_ahead_behind(repo_path, target_ref)
+    if final_counts:
+      res.ahead_after, res.behind_after = final_counts
+  elif res.pushed:
+    res.ahead_after, res.behind_after = 0, 0
+
+  if res.committed_files or res.pushed or res.rebased or res.fast_forwarded:
+    res.status = "updated"
+  else:
+    res.status = "clean"
+  return res
+
+
+def _is_submodule_synced_with_remote(sub_path: str) -> tuple[bool, str | None]:
+  """Check whether an initialized submodule is clean (ignoring junk) and has 0 unpushed commits."""
+  if not _is_git_repo_root(sub_path):
+    return True, None
+  branch, remote, upstream = _get_branch_and_remote(sub_path)
+  if not branch:
+    return False, "detached HEAD"
+  target_ref = upstream or (remote and _get_remote_default_ref(sub_path, remote, branch))
+  if not target_ref:
+    return False, "no remote tracking ref"
+  counts = _get_ahead_behind(sub_path, target_ref)
+  if counts and counts[0] > 0:
+    return False, f"ahead by {counts[0]} commit(s)"
+  entries = _get_git_status_entries(sub_path, ignore_submodules_dirty=True)
+  real_dirty = [p for xy, p, _ in entries if not (xy == "??" and _is_ignored_junk(p))]
+  if real_dirty:
+    return False, f"{len(real_dirty)} dirty file(s)"
+  return True, None
+
+
+def commit_and_push_website(
+  repo_path: str,
+  commit_message: str | None = None,
+  dry_run: bool = False,
+  fetch: bool = True,
+  rebase_if_behind: bool = True,
+  one_by_one: bool = False,
+  skip_untracked: bool = False,
+  include_themes: bool = False,
+) -> list[RepoSyncResult]:
+  """Commit and push a website repo and its initialized ``static``/``content`` submodules."""
+  results: list[RepoSyncResult] = []
+  blocked_submodules: set[str] = set()
+
+  for sub_name in ("static", "content"):
+    sub_path = os.path.join(repo_path, sub_name)
+    if _is_git_repo_root(sub_path):
+      sub_res = commit_and_push_repo(
+        sub_path,
+        commit_message=commit_message,
+        role=sub_name,
+        dry_run=dry_run,
+        fetch=fetch,
+        rebase_if_behind=rebase_if_behind,
+        one_by_one=one_by_one,
+        skip_untracked=skip_untracked,
+      )
+      results.append(sub_res)
+      if sub_res.status in ("error", "conflict"):
+        blocked_submodules.add(sub_name)
+      elif dry_run:
+        # In dry-run, submodule isn't pushed yet; still allow previewing parent gitlink change.
+        pass
+
+  theme_rel = os.path.join("themes", "sanskrit-documentation-theme-hugo")
+  theme_path = os.path.join(repo_path, theme_rel)
+  if _is_git_repo_root(theme_path):
+    if include_themes:
+      theme_res = commit_and_push_repo(
+        theme_path,
+        commit_message=commit_message,
+        role="theme",
+        dry_run=dry_run,
+        fetch=fetch,
+        rebase_if_behind=rebase_if_behind,
+        one_by_one=one_by_one,
+        skip_untracked=skip_untracked,
+      )
+      results.append(theme_res)
+      if theme_res.status in ("error", "conflict"):
+        blocked_submodules.add(theme_rel)
+    else:
+      synced, reason = _is_submodule_synced_with_remote(theme_path)
+      if not synced:
+        blocked_submodules.add(theme_rel)
+
+  parent_res = commit_and_push_repo(
+    repo_path,
+    commit_message=commit_message,
+    role="site",
+    dry_run=dry_run,
+    fetch=fetch,
+    rebase_if_behind=rebase_if_behind,
+    one_by_one=one_by_one,
+    skip_untracked=skip_untracked,
+    blocked_submodules=blocked_submodules,
+  )
+  results.append(parent_res)
+  return results
+
+
+def push_all_websites(
+  git_base: str = GIT_BASE,
+  groups: Iterable[str] | None = None,
+  repos: Iterable[str] | None = None,
+  commit_message: str | None = None,
+  dry_run: bool = False,
+  fetch: bool = True,
+  rebase_if_behind: bool = True,
+  one_by_one: bool = False,
+  skip_untracked: bool = False,
+  include_themes: bool = False,
+) -> list[RepoSyncResult]:
+  """Commit and push all matching website repositories and their submodules."""
+  paths = get_website_repo_paths(git_base=git_base, groups=groups, repos=repos)
+  all_results: list[RepoSyncResult] = []
+  for repo_path in paths:
+    all_results.extend(
+      commit_and_push_website(
+        repo_path=repo_path,
+        commit_message=commit_message,
+        dry_run=dry_run,
+        fetch=fetch,
+        rebase_if_behind=rebase_if_behind,
+        one_by_one=one_by_one,
+        skip_untracked=skip_untracked,
+        include_themes=include_themes,
+      )
+    )
+  return all_results
+
+
+def format_sync_summary(results: list[RepoSyncResult], git_base: str = GIT_BASE) -> str:
+  lines: list[str] = []
+  counts: dict[str, int] = {}
+  for r in results:
+    counts[r.status] = counts.get(r.status, 0) + 1
+    if r.status == "clean" and not r.warnings:
+      continue
+    rel = os.path.relpath(r.repo_path, git_base) if r.repo_path.startswith(git_base) else r.repo_path
+    parts = [f"[{r.status}] {rel} ({r.branch or 'DETACHED'})"]
+    if r.committed_files:
+      verb = "would commit" if r.status == "dry_run" else "committed"
+      parts.append(f"{verb} {len(r.committed_files)} path(s)")
+    if r.fast_forwarded:
+      parts.append("fast-forwarded")
+    if r.rebased:
+      parts.append("rebased")
+    if r.pushed:
+      parts.append("pushed")
+    elif r.status == "dry_run" and (r.ahead_after > 0 or r.behind_before > 0):
+      parts.append(f"ahead={r.ahead_before}->{r.ahead_after}, behind={r.behind_before}")
+    if r.error:
+      parts.append(f"ERROR: {r.error}")
+    lines.append(" - ".join(parts))
+    for w in r.warnings:
+      lines.append(f"    warn: {w}")
+  header = "Summary: " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+  return "\n".join([header, *lines]) if lines else header
+
+
+def force_site_rebuild(git_base: str = GIT_BASE):
+  for repo_path in get_website_repo_paths(git_base=git_base):
+    run_command(command=f'git -C "{repo_path}" commit --allow-empty -m "Force rebuild of site"')
+
+
+def run_command_in_submodule_repos(command, sub_dirs=None, git_base: str = GIT_BASE):
+  for group in sorted(os.listdir(git_base)):
+    group_path = os.path.join(git_base, group)
+    if not os.path.isdir(group_path):
+      continue
+    for sub_dir in sorted(os.listdir(group_path)):
+      if sub_dirs is not None and sub_dir not in sub_dirs:
+        continue
+      repo_path = os.path.join(group_path, sub_dir)
+      if not os.path.exists(os.path.join(repo_path, ".gitmodules")):
+        continue
+      logging.info("Processing %s", repo_path)
+      run_command(command, cwd=repo_path)
+
+
+def pull_all(sub_dirs=None):
+  command = "git pull --recurse-submodules"
+  run_command_in_submodule_repos(command=command, sub_dirs=sub_dirs)
+
+
+def fsck_all(sub_dirs=None):
+  command = "git fsck"
+  run_command_in_submodule_repos(command=command, sub_dirs=sub_dirs)
+
+
+def unshallow_all(sub_dirs=None):
+  command = "git submodule foreach -q --recursive 'git fetch --unshallow'"
+  run_command_in_submodule_repos(command=command, sub_dirs=sub_dirs)
+
+
+def set_submodule_branches(sub_dirs=None):
+  command = (
+    "git submodule foreach -q --recursive "
+    "'git checkout -b $(git config -f $toplevel/.gitmodules submodule.$name.branch || echo master) "
+    "|| git checkout $(git config -f $toplevel/.gitmodules submodule.$name.branch || echo master)'"
+  )
+  run_command_in_submodule_repos(command=command, sub_dirs=sub_dirs)
+  command = (
+    "git submodule foreach -q --recursive "
+    "'git branch --set-upstream-to=origin/$(git config -f $toplevel/.gitmodules submodule.$name.branch || echo master) "
+    "|| git checkout $(git config -f $toplevel/.gitmodules submodule.$name.branch || echo master)'"
+  )
+  run_command_in_submodule_repos(command=command, sub_dirs=sub_dirs)
+
+
+def reclone_all_with_submods():
+  for group in os.listdir(GIT_BASE):
+    group_path = os.path.join(GIT_BASE, group)
+    if not os.path.isdir(group_path) or group in ["vishvAsa", "sanskrit-coders"]:
+      logging.info("Skipping %s", group_path)
+      continue
+    sub_dirs = list(os.listdir(group_path))
+    if group in ["vishvAsa"]:
+      sub_dirs = list(itertools.dropwhile(lambda x: x != "vedAH_Rk", sub_dirs))
+    for sub_dir in sub_dirs:
+      repo_path = os.path.join(GIT_BASE, group, sub_dir)
+      if sub_dir in ["rahaShTippanyaH", "raw_etexts"] or not os.path.exists(os.path.join(repo_path, ".gitmodules")):
+        logging.info("Skipping %s", repo_path)
+        continue
+      logging.info("Processing %s", repo_path)
+      origin_url = _run_git(repo_path, ["config", "--get", "remote.origin.url"]).stdout.strip()
+      full_path_tmp = os.path.join(GIT_BASE, group, sub_dir + "_tmp")
+      shutil.rmtree(full_path_tmp, ignore_errors=True)
+      clone_repo(origin_url, full_path_tmp)
+      for f in os.listdir(repo_path):
+        if str(f).split(".")[-1] in ["ipr", "iml", "iws"]:
+          shutil.copy(os.path.join(repo_path, f), full_path_tmp)
+      shutil.rmtree(repo_path)
+      shutil.move(full_path_tmp, repo_path)
+
+
+def clone_repo(origin_url, dest_path):
+  os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+  default_branch_options = ["master", "main"]
+  for default_branch in default_branch_options:
+    try:
+      command = f'git clone --recurse-submodules -b {default_branch} "{origin_url}" "{dest_path}"'
+      run_command(command=command, check=True)
+      break
+    except subprocess.CalledProcessError:
+      logging.error("Failed cloning %s with branch %s.", origin_url, default_branch)
+
+
+def clone_all_with_submods(groups=None, repos=None):
+  def _clone_all_in_dict(repo_dict):
+    for group, repo_list in repo_dict.items():
+      if groups is not None and group not in groups:
+        continue
+      github_org = GITHUB_ORGS.get(group, group)
+      for repo in repo_list:
+        if repos is not None and repo not in repos:
+          continue
+        full_path = get_local_repo_path(group, repo, git_base=GIT_BASE)
+        origin_url = f"https://github.com/{github_org}/{repo}.git"
+        if os.path.exists(full_path):
+          logging.info("Skipping %s", full_path)
+          continue
+        clone_repo(origin_url=origin_url, dest_path=full_path)
+
+  _clone_all_in_dict(repo_dict=website_repos)
+  _clone_all_in_dict(repo_dict=reg_repos)
+
+
+def get_modified_files(cwd=None):
+  """Get the list of modified tracked files."""
+  res = _run_git(cwd or os.getcwd(), ["ls-files", "-m"])
+  return res.stdout.splitlines()
+
+
+def add_commit_push(files, cwd=None):
+  """Stage, commit, and push a batch of files."""
+  if not files:
+    return
+  repo = cwd or os.getcwd()
+  _run_git(repo, ["add", "--", *files], check=True)
+  commit_message = f"Batch commit for files {files[0]} to {files[-1]}"
+  _run_git(repo, ["commit", "-m", commit_message], check=True)
+  _run_git(repo, ["push"], check=True)
+
+
+def batch_and_push_modified(dir_path):
+  batch_size = 100
+  os.chdir(dir_path)
+  logging.info("Processing %s", dir_path)
+  _run_git(dir_path, ["reset"])
+  modified_files = get_modified_files(cwd=dir_path)
+
+  filtered_files = [
+    file for file in modified_files
+    if os.path.exists(os.path.join(dir_path, file))
+    and os.path.getsize(os.path.join(dir_path, file)) <= MAX_FILE_SIZE_BYTES
+  ]
+  logging.info(
+    "Got %d modified files; filtered to %d files below 99 MB.",
+    len(modified_files),
+    len(filtered_files),
+  )
+  batch = []
+  for file in filtered_files:
+    batch.append(file)
+    if len(batch) == batch_size:
+      add_commit_push(batch, cwd=dir_path)
+      batch = []
+  if batch:
+    add_commit_push(batch, cwd=dir_path)
+
+
+def push_commits_one_by_one(repo_path, remote_name=None, branch_name=None, dry_run=False, no_confirm=False):
+  """Find pending commits in a repository or submodule and push them one by one."""
+  if not os.path.isdir(repo_path):
+    logging.error("Provided path '%s' is not a valid directory.", repo_path)
+    return False
+
+  val = _run_git(repo_path, ["rev-parse", "--is-inside-work-tree"])
+  if val.returncode != 0 or val.stdout.strip() != "true":
+    logging.error("Provided path '%s' is not a Git repository or submodule.", repo_path)
+    return False
+
+  logging.info("Operating in repository: %s", os.path.abspath(repo_path))
+
+  if not branch_name:
+    br = _run_git(repo_path, ["rev-parse", "--abbrev-ref", "HEAD"])
+    branch_name = br.stdout.strip()
+    if br.returncode != 0 or not branch_name or branch_name == "HEAD":
+      logging.error("Could not determine current branch or repository is in a detached HEAD state.")
+      return False
+
+  if not remote_name:
+    rem = _run_git(repo_path, ["config", f"branch.{branch_name}.remote"])
+    remote_name = rem.stdout.strip()
+    if not remote_name:
+      logging.warning("Could not determine a remote for branch '%s'. Defaulting to 'origin'.", branch_name)
+      remote_name = "origin"
+
+  logging.info("Target: Pushing to branch '%s' on remote '%s'", branch_name, remote_name)
+  _run_git(repo_path, ["fetch", remote_name])
+
+  remote_branch_ref = f"{remote_name}/{branch_name}"
+  rev_res = _run_git(repo_path, ["rev-list", f"{remote_branch_ref}..{branch_name}"])
+  if rev_res.returncode != 0:
+    logging.warning("Could not find remote branch '%s'. Assuming all local commits are pending.", remote_branch_ref)
+    rev_res = _run_git(repo_path, ["rev-list", "--reverse", branch_name])
+    commit_hashes = rev_res.stdout.splitlines() if rev_res.returncode == 0 else []
+  else:
+    commit_hashes = rev_res.stdout.splitlines()[::-1] if rev_res.stdout else []
+
+  if not commit_hashes:
+    logging.info("Branch '%s' is up to date with '%s'. Nothing to push.", branch_name, remote_branch_ref)
+    return True
+
+  total_commits = len(commit_hashes)
+  logging.info("Found %d pending commit(s).", total_commits)
+
+  for i, commit_hash in enumerate(commit_hashes):
+    commit_msg = _run_git(repo_path, ["log", "-1", "--pretty=%s", commit_hash]).stdout.strip()
+    logging.info("(%d/%d) Commit: %s - %s", i + 1, total_commits, commit_hash[:12], commit_msg)
+
+    push_args = ["push", remote_name, f"{commit_hash}:{branch_name}"]
+    if dry_run:
+      logging.info("  [DRY RUN] Would execute: git %s", " ".join(push_args))
+      continue
+
+    if not no_confirm:
+      response = input("  Push this commit? [Y/n/q] ").lower()
+      if response == "q":
+        return False
+      if response in ("n",) or response not in ("y", ""):
+        continue
+
+    push_res = _run_git(repo_path, push_args)
+    if push_res.returncode != 0:
+      logging.error("Failed to push commit %s: %s", commit_hash[:12], push_res.stderr.strip())
+      return False
+
+  logging.info("All pending commits have been pushed successfully.")
+  return True
+
+
+def update_workflow_files(source_dir, file_path, base_dir="/home/vvasuki/gitland/vishvAsa"):
+  src_file = os.path.join(base_dir, source_dir, file_path)
+  for entry in os.listdir(base_dir):
+    entry_dir = os.path.join(base_dir, entry)
+    if os.path.isdir(entry_dir) and entry != source_dir:
+      target_file = os.path.join(entry_dir, file_path)
+      target_dir = os.path.dirname(target_file)
+      content_dir = os.path.join(entry_dir, "content/.github/workflows")
+      if os.path.isdir(target_dir) and os.path.isdir(content_dir):
+        try:
+          shutil.copy2(src_file, target_file)
+          print(f"Copied to {target_file}")
+        except Exception as e:
+          print(f"Failed to copy to {target_file}: {e}")
+
+
+def run_command_in_subdirs_with_content_mod(command):
+  base_dir = "/home/vvasuki/gitland/vishvAsa"
+  for entry in os.listdir(base_dir):
+    if os.path.isdir(os.path.join(base_dir, entry)):
+      target_dir = os.path.join(base_dir, entry, "content/.github/workflows")
+      if os.path.isdir(target_dir):
+        run_command(command=command % entry, check=True, cwd=base_dir)
+
+
+def run_command_in_subdirs_without_content_mod(command):
+  base_dir = "/home/vvasuki/gitland/vishvAsa"
+  for entry in os.listdir(base_dir):
+    if os.path.isdir(os.path.join(base_dir, entry)):
+      target_dir = os.path.join(base_dir, entry, "content/.github/workflows")
+      if not os.path.isdir(target_dir):
+        run_command(command=command % entry, check=True, cwd=base_dir)
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+  parser = argparse.ArgumentParser(description="Git/GitHub helper for website and curation repos.")
+  sub = parser.add_subparsers(dest="command", required=True)
+
+  p_push = sub.add_parser("push-websites", help="Commit and push website repos (including static/content submodules).")
+  p_push.add_argument("--git-base", default=GIT_BASE, help=f"Base gitland directory (default: {GIT_BASE})")
+  p_push.add_argument("--group", action="append", dest="groups", help="Filter by group/org (repeatable)")
+  p_push.add_argument("--repo", action="append", dest="repos", help="Filter by repo name, group/repo, or path (repeatable)")
+  p_push.add_argument("-m", "--message", default=None, help="Commit message (default: contextual)")
+  p_push.add_argument("--dry-run", action="store_true", help="Inspect and print planned actions without modifying repos")
+  p_push.add_argument("--no-fetch", action="store_true", help="Skip git fetch before comparing with upstream")
+  p_push.add_argument("--no-rebase", action="store_true", help="Do not rebase if diverged from upstream")
+  p_push.add_argument("--one-by-one", action="store_true", help="Push pending commits one by one")
+  p_push.add_argument("--skip-untracked", action="store_true", help="Do not stage untracked files")
+  p_push.add_argument("--include-themes", action="store_true", help="Also commit/push themes/ submodule if dirty")
+
+  p_status = sub.add_parser("status-websites", help="Dry-run status summary across website repos and submodules.")
+  p_status.add_argument("--git-base", default=GIT_BASE)
+  p_status.add_argument("--group", action="append", dest="groups")
+  p_status.add_argument("--repo", action="append", dest="repos")
+  p_status.add_argument("--no-fetch", action="store_true")
+
+  p_one = sub.add_parser("push-one-by-one", help="Push pending commits in a repo one by one.")
+  p_one.add_argument("repo_path", help="Path to git repository or submodule")
+  p_one.add_argument("--remote", default=None)
+  p_one.add_argument("--branch", default=None)
+  p_one.add_argument("--dry-run", action="store_true")
+  p_one.add_argument("--no-confirm", action="store_true")
+
+  p_pull = sub.add_parser("pull-all", help="Run git pull --recurse-submodules in submodule repos.")
+  p_pull.add_argument("--sub-dir", action="append", dest="sub_dirs")
+
+  sub.add_parser("force-rebuild", help="Create empty commits across website repos to trigger CI rebuilds.")
+  return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+  _configure_logging()
+  parser = _build_arg_parser()
+  args = parser.parse_args(argv)
+
+  if args.command == "push-websites":
+    results = push_all_websites(
+      git_base=args.git_base,
+      groups=args.groups,
+      repos=args.repos,
+      commit_message=args.message,
+      dry_run=args.dry_run,
+      fetch=not args.no_fetch,
+      rebase_if_behind=not args.no_rebase,
+      one_by_one=args.one_by_one,
+      skip_untracked=args.skip_untracked,
+      include_themes=args.include_themes,
+    )
+    print(format_sync_summary(results, git_base=args.git_base))
+    has_errors = any(r.status in ("error", "conflict") for r in results)
+    return 1 if has_errors else 0
+
+  if args.command == "status-websites":
+    results = push_all_websites(
+      git_base=args.git_base,
+      groups=args.groups,
+      repos=args.repos,
+      dry_run=True,
+      fetch=not args.no_fetch,
+    )
+    print(format_sync_summary(results, git_base=args.git_base))
+    has_errors = any(r.status in ("error", "conflict") for r in results)
+    return 1 if has_errors else 0
+
+  if args.command == "push-one-by-one":
+    ok = push_commits_one_by_one(
+      repo_path=args.repo_path,
+      remote_name=args.remote,
+      branch_name=args.branch,
+      dry_run=args.dry_run,
+      no_confirm=args.no_confirm,
+    )
+    return 0 if ok else 1
+
+  if args.command == "pull-all":
+    pull_all(sub_dirs=args.sub_dirs)
+    return 0
+
+  if args.command == "force-rebuild":
+    force_site_rebuild()
+    return 0
+
+  return 1
+
+
+if __name__ == "__main__":
+  raise SystemExit(main())

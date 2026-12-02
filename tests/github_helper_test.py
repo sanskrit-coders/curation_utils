@@ -1,0 +1,170 @@
+"""Tests for scripts/github_helper.py using temporary local git repositories."""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+SCRIPT_PATH = Path(__file__).resolve().parent.parent / "scripts" / "github_helper.py"
+
+
+def _load_helper():
+  import sys
+  spec = importlib.util.spec_from_file_location("github_helper", SCRIPT_PATH)
+  mod = importlib.util.module_from_spec(spec)
+  assert spec.loader is not None
+  sys.modules[spec.name] = mod
+  spec.loader.exec_module(mod)
+  return mod
+
+
+def _git(cwd: Path, *args: str) -> str:
+  env = os.environ.copy()
+  env["GIT_AUTHOR_NAME"] = "Test User"
+  env["GIT_AUTHOR_EMAIL"] = "test@example.com"
+  env["GIT_COMMITTER_NAME"] = "Test User"
+  env["GIT_COMMITTER_EMAIL"] = "test@example.com"
+  env["GIT_TERMINAL_PROMPT"] = "0"
+  # Allow local file:// submodule clones in tests without changing global git config.
+  proc = subprocess.run(
+    ["git", "-c", "protocol.file.allow=always", "-C", str(cwd), *args],
+    capture_output=True,
+    text=True,
+    check=True,
+    env=env,
+  )
+  return proc.stdout.strip()
+
+
+def _init_repo_with_remote(tmp_path: Path, name: str, branch: str = "master") -> tuple[Path, Path]:
+  bare = tmp_path / f"{name}.git"
+  bare.mkdir()
+  _git(bare, "init", "--bare", "-b", branch)
+
+  work = tmp_path / name
+  _git(tmp_path, "clone", str(bare), str(work))
+  _git(work, "checkout", "-B", branch)
+  (work / "README.md").write_text(f"# {name}\n", encoding="utf-8")
+  _git(work, "add", "README.md")
+  _git(work, "commit", "-m", "Initial commit")
+  _git(work, "push", "-u", "origin", branch)
+  return work, bare
+
+
+def test_website_with_submodules_dry_run_and_push(tmp_path: Path):
+  gh = _load_helper()
+
+  # Create separate bare remotes for static, content, and parent site
+  static_seed, static_bare = _init_repo_with_remote(tmp_path, "site_static", branch="static_files")
+  content_seed, content_bare = _init_repo_with_remote(tmp_path, "site_content", branch="content")
+  site_work, site_bare = _init_repo_with_remote(tmp_path, "site_master", branch="master")
+
+  _git(site_work, "submodule", "add", "-b", "static_files", str(static_bare), "static")
+  _git(site_work, "submodule", "add", "-b", "content", str(content_bare), "content")
+  _git(site_work, "commit", "-m", "Add submodules")
+  _git(site_work, "push", "origin", "master")
+
+  # Make edits in static, content, plus __pycache__ junk in content
+  (site_work / "static" / "a.md").write_text("static text\n", encoding="utf-8")
+  (site_work / "content" / "b.md").write_text("content text\n", encoding="utf-8")
+  cache_dir = site_work / "content" / "pkg" / "__pycache__"
+  cache_dir.mkdir(parents=True)
+  (cache_dir / "mod.cpython-312.pyc").write_bytes(b"\x00\x01")
+
+  # Dry run must not mutate anything
+  dry_results = gh.commit_and_push_website(str(site_work), dry_run=True)
+  assert [r.status for r in dry_results] == ["dry_run", "dry_run", "clean"]
+  assert any("__pycache__" in w for w in dry_results[1].warnings)
+  assert _git(site_work / "static", "rev-parse", "HEAD") == _git(static_seed, "rev-parse", "HEAD")
+
+  # Real run commits & pushes static -> content -> parent master
+  results = gh.commit_and_push_website(str(site_work), dry_run=False)
+  assert [r.status for r in results] == ["updated", "updated", "updated"]
+  assert all(r.pushed for r in results)
+
+  # Verify __pycache__ was NOT committed into content
+  tracked_content = _git(site_work / "content", "ls-files")
+  assert "b.md" in tracked_content
+  assert "__pycache__" not in tracked_content
+
+  # Verify bare remotes received the commits and parent master points to latest submodule SHAs
+  assert _git(site_work / "static", "rev-parse", "HEAD") == _git(static_bare, "rev-parse", "static_files")
+  assert _git(site_work / "content", "rev-parse", "HEAD") == _git(content_bare, "rev-parse", "content")
+  assert _git(site_work, "rev-parse", "HEAD") == _git(site_bare, "rev-parse", "master")
+  assert _git(site_work, "status", "--porcelain", "--ignore-submodules=dirty") == ""
+
+
+def test_commit_and_push_repo_rebases_when_diverged(tmp_path: Path):
+  gh = _load_helper()
+  work1, bare = _init_repo_with_remote(tmp_path, "repo1", branch="content")
+
+  # Second clone pushes an upstream commit
+  work2 = tmp_path / "repo2"
+  _git(tmp_path, "clone", "-b", "content", str(bare), str(work2))
+  (work2 / "remote_file.md").write_text("from remote\n", encoding="utf-8")
+  _git(work2, "add", "remote_file.md")
+  _git(work2, "commit", "-m", "Remote commit")
+  _git(work2, "push", "origin", "content")
+
+  # Local clone modifies a different file
+  (work1 / "site_file.md").write_text("from site\n", encoding="utf-8")
+  res = gh.commit_and_push_repo(str(work1), commit_message="Site commit")
+  assert res.status == "updated"
+  assert res.rebased is True
+  assert res.pushed is True
+  assert _git(work1, "rev-parse", "HEAD") == _git(bare, "rev-parse", "content")
+
+
+def test_commit_and_push_repo_aborts_conflicting_rebase(tmp_path: Path):
+  gh = _load_helper()
+  work1, bare = _init_repo_with_remote(tmp_path, "repo1", branch="content")
+
+  work2 = tmp_path / "repo2"
+  _git(tmp_path, "clone", "-b", "content", str(bare), str(work2))
+  (work2 / "README.md").write_text("remote change\n", encoding="utf-8")
+  _git(work2, "add", "README.md")
+  _git(work2, "commit", "-m", "Remote edit")
+  _git(work2, "push", "origin", "content")
+
+  (work1 / "README.md").write_text("local conflicting change\n", encoding="utf-8")
+  res = gh.commit_and_push_repo(str(work1))
+  assert res.status == "conflict"
+  assert not (work1 / ".git" / "rebase-merge").exists()
+
+
+def test_detached_head_refuses_push(tmp_path: Path):
+  gh = _load_helper()
+  work, _ = _init_repo_with_remote(tmp_path, "detached", branch="master")
+  head_sha = _git(work, "rev-parse", "HEAD")
+  _git(work, "checkout", head_sha)
+
+  res = gh.commit_and_push_repo(str(work))
+  assert res.status == "error"
+  assert "Detached HEAD" in (res.error or "")
+
+
+def test_get_website_repo_paths_and_cli(tmp_path: Path):
+  gh = _load_helper()
+  # Simulate gitland/subhashita/subhAShita.github.io and gitland/vishvAsa/new_site
+  subh_path = tmp_path / "subhashita" / "subhAShita.github.io"
+  subh_path.mkdir(parents=True)
+  _git(subh_path, "init", "-q")
+
+  extra_site = tmp_path / "vishvAsa" / "new_site"
+  extra_site.mkdir(parents=True)
+  _git(extra_site, "init", "-q")
+
+  paths = gh.get_website_repo_paths(git_base=str(tmp_path))
+  assert str(subh_path) in paths
+  assert str(extra_site) in paths
+
+  filtered = gh.get_website_repo_paths(git_base=str(tmp_path), repos=["new_site"])
+  assert filtered == [str(extra_site)]
+
+  rc = gh.main(["status-websites", "--git-base", str(tmp_path), "--no-fetch", "--repo", "new_site"])
+  # Detached/empty unborn repo without remote yields error exit 1 cleanly
+  assert rc in (0, 1)
