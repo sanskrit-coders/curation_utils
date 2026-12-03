@@ -47,6 +47,7 @@ def _init_repo_with_remote(tmp_path: Path, name: str, branch: str = "master") ->
 
   work = tmp_path / name
   _git(tmp_path, "clone", str(bare), str(work))
+  _git(work, "config", "core.excludesfile", "/dev/null")
   _git(work, "checkout", "-B", branch)
   (work / "README.md").write_text(f"# {name}\n", encoding="utf-8")
   _git(work, "add", "README.md")
@@ -65,6 +66,8 @@ def test_website_with_submodules_dry_run_and_push(tmp_path: Path):
 
   _git(site_work, "submodule", "add", "-b", "static_files", str(static_bare), "static")
   _git(site_work, "submodule", "add", "-b", "content", str(content_bare), "content")
+  _git(site_work / "static", "config", "core.excludesfile", "/dev/null")
+  _git(site_work / "content", "config", "core.excludesfile", "/dev/null")
   _git(site_work, "commit", "-m", "Add submodules")
   _git(site_work, "push", "origin", "master")
 
@@ -168,3 +171,24 @@ def test_get_website_repo_paths_and_cli(tmp_path: Path):
   rc = gh.main(["status-websites", "--git-base", str(tmp_path), "--no-fetch", "--repo", "new_site"])
   # Detached/empty unborn repo without remote yields error exit 1 cleanly
   assert rc in (0, 1)
+
+
+def test_get_all_repo_paths_includes_doc_curation_and_dicts(tmp_path: Path):
+  gh = _load_helper()
+  doc_cur = tmp_path / "sanskrit-coders" / "doc_curation"
+  doc_cur.mkdir(parents=True)
+  _git(doc_cur, "init", "-q")
+
+  dicts_repo = tmp_path / "indic-dict" / "dicts" / "stardict-sanskrit"
+  dicts_repo.mkdir(parents=True)
+  _git(dicts_repo, "init", "-q")
+
+  site_repo = tmp_path / "vishvAsa" / "notes"
+  site_repo.mkdir(parents=True)
+  _git(site_repo, "init", "-q")
+
+  all_paths = gh.get_all_repo_paths(git_base=str(tmp_path))
+  assert str(doc_cur) in all_paths
+  assert str(dicts_repo) in all_paths
+  assert str(site_repo) in all_paths
+  assert str(doc_cur) not in gh.get_website_repo_paths(git_base=str(tmp_path))

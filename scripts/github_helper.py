@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import itertools
 import logging
 import os
@@ -347,19 +348,23 @@ def get_local_repo_path(group: str, repo: str, git_base: str = GIT_BASE) -> str:
   local_group = LOCAL_GROUP_DIRS.get(group, group)
   full_path = os.path.join(git_base, local_group, repo)
   if group == "indic-dict" and repo.startswith("stardict-") and repo != "stardict-dictionary-updater":
+    dicts_clone = os.path.join(git_base, "indic-dict", "dicts", repo)
+    if os.path.exists(dicts_clone):
+      return dicts_clone
     nested = os.path.join(git_base, "indic-dict", "stardict", repo)
     if os.path.exists(nested) or not os.path.exists(full_path):
       return nested
   return full_path
 
 
-def get_website_repo_paths(
+def _collect_repo_paths_from_dict(
+  repo_dict: dict[str, list[str]],
   git_base: str = GIT_BASE,
   groups: Iterable[str] | None = None,
   repos: Iterable[str] | None = None,
-  include_vishvasa_scan: bool = True,
+  include_vishvasa_scan: bool = False,
 ) -> list[str]:
-  """Resolve existing local website repository paths in deterministic order."""
+  """Resolve existing local repository paths from a group->repos dictionary."""
   group_filter = {LOCAL_GROUP_DIRS.get(g, g) for g in groups} if groups else None
   raw_repo_filters = list(repos) if repos else None
 
@@ -373,14 +378,13 @@ def get_website_repo_paths(
     seen_paths.add(real)
     candidates.append((group, repo, path))
 
-  # If explicit filesystem paths were passed in --repos, accept them directly.
   if raw_repo_filters:
     for item in raw_repo_filters:
       if os.path.sep in item and _is_git_repo_root(item):
         parent = os.path.basename(os.path.dirname(os.path.abspath(item)))
         _add_candidate(parent, os.path.basename(os.path.abspath(item)), os.path.abspath(item))
 
-  for group, repo_list in website_repos.items():
+  for group, repo_list in repo_dict.items():
     local_group = LOCAL_GROUP_DIRS.get(group, group)
     if group_filter and local_group not in group_filter and group not in group_filter:
       continue
@@ -397,14 +401,54 @@ def get_website_repo_paths(
 
   if raw_repo_filters:
     filter_set = set(raw_repo_filters)
+    abs_filter_set = {os.path.abspath(x) for x in filter_set}
     filtered: list[str] = []
     for group, repo, path in candidates:
       rel = f"{group}/{repo}"
-      if repo in filter_set or rel in filter_set or os.path.abspath(path) in {os.path.abspath(x) for x in filter_set}:
+      if repo in filter_set or rel in filter_set or os.path.abspath(path) in abs_filter_set:
         filtered.append(path)
     return filtered
 
   return [path for _, _, path in candidates]
+
+
+def get_website_repo_paths(
+  git_base: str = GIT_BASE,
+  groups: Iterable[str] | None = None,
+  repos: Iterable[str] | None = None,
+  include_vishvasa_scan: bool = True,
+) -> list[str]:
+  """Resolve existing local website repository paths in deterministic order."""
+  return _collect_repo_paths_from_dict(
+    website_repos,
+    git_base=git_base,
+    groups=groups,
+    repos=repos,
+    include_vishvasa_scan=include_vishvasa_scan,
+  )
+
+
+def get_all_repo_paths(
+  git_base: str = GIT_BASE,
+  groups: Iterable[str] | None = None,
+  repos: Iterable[str] | None = None,
+  include_vishvasa_scan: bool = True,
+) -> list[str]:
+  """Resolve all website and regular curation/code repository paths (including doc_curation)."""
+  combined: dict[str, list[str]] = {}
+  for src in (website_repos, reg_repos):
+    for group, repo_list in src.items():
+      combined.setdefault(group, [])
+      for r in repo_list:
+        if r not in combined[group]:
+          combined[group].append(r)
+  return _collect_repo_paths_from_dict(
+    combined,
+    git_base=git_base,
+    groups=groups,
+    repos=repos,
+    include_vishvasa_scan=include_vishvasa_scan,
+  )
 
 
 def _default_commit_message(repo_path: str, role: str | None = None) -> str:
@@ -719,6 +763,74 @@ def commit_and_push_website(
   return results
 
 
+def _prefetch_repos(paths: Iterable[str], include_themes: bool = False, max_workers: int = 8) -> set[str]:
+  """Pre-fetch unique repos and initialized submodules in parallel. Returns succeeded realpaths."""
+  targets: list[str] = []
+  seen: set[str] = set()
+  sub_names = ["static", "content"] + ([os.path.join("themes", "sanskrit-documentation-theme-hugo")] if include_themes else [])
+  for repo_path in paths:
+    for candidate in [os.path.join(repo_path, s) for s in sub_names] + [repo_path]:
+      real = os.path.realpath(candidate)
+      if real in seen or not _is_git_repo_root(candidate):
+        continue
+      seen.add(real)
+      targets.append(candidate)
+
+  def _fetch_one(p: str) -> str | None:
+    branch, remote, _ = _get_branch_and_remote(p)
+    if not branch or not remote:
+      return None
+    res = _run_git(p, ["fetch", remote])
+    return os.path.realpath(p) if res.returncode == 0 else None
+
+  succeeded: set[str] = set()
+  with ThreadPoolExecutor(max_workers=max_workers) as pool:
+    for ok_path in pool.map(_fetch_one, targets):
+      if ok_path:
+        succeeded.add(ok_path)
+  return succeeded
+
+
+def _push_repo_list(
+  paths: list[str],
+  commit_message: str | None = None,
+  dry_run: bool = False,
+  fetch: bool = True,
+  rebase_if_behind: bool = True,
+  one_by_one: bool = False,
+  skip_untracked: bool = False,
+  include_themes: bool = False,
+) -> list[RepoSyncResult]:
+  prefetched = _prefetch_repos(paths, include_themes=include_themes) if fetch else set()
+  all_results: list[RepoSyncResult] = []
+  for repo_path in paths:
+    # Skip per-repo fetch when prefetch already succeeded for all subpaths of this repo.
+    sub_candidates = [
+      os.path.join(repo_path, "static"),
+      os.path.join(repo_path, "content"),
+      repo_path,
+    ]
+    if include_themes:
+      sub_candidates.append(os.path.join(repo_path, "themes", "sanskrit-documentation-theme-hugo"))
+    all_prefetched = fetch and all(
+      (not _is_git_repo_root(p)) or (os.path.realpath(p) in prefetched)
+      for p in sub_candidates
+    )
+    all_results.extend(
+      commit_and_push_website(
+        repo_path=repo_path,
+        commit_message=commit_message,
+        dry_run=dry_run,
+        fetch=(fetch and not all_prefetched),
+        rebase_if_behind=rebase_if_behind,
+        one_by_one=one_by_one,
+        skip_untracked=skip_untracked,
+        include_themes=include_themes,
+      )
+    )
+  return all_results
+
+
 def push_all_websites(
   git_base: str = GIT_BASE,
   groups: Iterable[str] | None = None,
@@ -733,21 +845,42 @@ def push_all_websites(
 ) -> list[RepoSyncResult]:
   """Commit and push all matching website repositories and their submodules."""
   paths = get_website_repo_paths(git_base=git_base, groups=groups, repos=repos)
-  all_results: list[RepoSyncResult] = []
-  for repo_path in paths:
-    all_results.extend(
-      commit_and_push_website(
-        repo_path=repo_path,
-        commit_message=commit_message,
-        dry_run=dry_run,
-        fetch=fetch,
-        rebase_if_behind=rebase_if_behind,
-        one_by_one=one_by_one,
-        skip_untracked=skip_untracked,
-        include_themes=include_themes,
-      )
-    )
-  return all_results
+  return _push_repo_list(
+    paths=paths,
+    commit_message=commit_message,
+    dry_run=dry_run,
+    fetch=fetch,
+    rebase_if_behind=rebase_if_behind,
+    one_by_one=one_by_one,
+    skip_untracked=skip_untracked,
+    include_themes=include_themes,
+  )
+
+
+def push_all_repos(
+  git_base: str = GIT_BASE,
+  groups: Iterable[str] | None = None,
+  repos: Iterable[str] | None = None,
+  commit_message: str | None = None,
+  dry_run: bool = False,
+  fetch: bool = True,
+  rebase_if_behind: bool = True,
+  one_by_one: bool = False,
+  skip_untracked: bool = False,
+  include_themes: bool = False,
+) -> list[RepoSyncResult]:
+  """Commit and push all website and regular curation/code repos (including doc_curation)."""
+  paths = get_all_repo_paths(git_base=git_base, groups=groups, repos=repos)
+  return _push_repo_list(
+    paths=paths,
+    commit_message=commit_message,
+    dry_run=dry_run,
+    fetch=fetch,
+    rebase_if_behind=rebase_if_behind,
+    one_by_one=one_by_one,
+    skip_untracked=skip_untracked,
+    include_themes=include_themes,
+  )
 
 
 def format_sync_summary(results: list[RepoSyncResult], git_base: str = GIT_BASE) -> str:
@@ -1040,23 +1173,34 @@ def _build_arg_parser() -> argparse.ArgumentParser:
   parser = argparse.ArgumentParser(description="Git/GitHub helper for website and curation repos.")
   sub = parser.add_subparsers(dest="command", required=True)
 
+  def _add_repo_filter_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--git-base", default=GIT_BASE, help=f"Base gitland directory (default: {GIT_BASE})")
+    p.add_argument("--group", action="append", dest="groups", help="Filter by group/org (repeatable)")
+    p.add_argument("--repo", action="append", dest="repos", help="Filter by repo name, group/repo, or path (repeatable)")
+
+  def _add_push_args(p: argparse.ArgumentParser) -> None:
+    _add_repo_filter_args(p)
+    p.add_argument("-m", "--message", default=None, help="Commit message (default: contextual)")
+    p.add_argument("--dry-run", action="store_true", help="Inspect and print planned actions without modifying repos")
+    p.add_argument("--no-fetch", action="store_true", help="Skip git fetch before comparing with upstream")
+    p.add_argument("--no-rebase", action="store_true", help="Do not rebase if diverged from upstream")
+    p.add_argument("--one-by-one", action="store_true", help="Push pending commits one by one")
+    p.add_argument("--skip-untracked", action="store_true", help="Do not stage untracked files")
+    p.add_argument("--include-themes", action="store_true", help="Also commit/push themes/ submodule if dirty")
+
   p_push = sub.add_parser("push-websites", help="Commit and push website repos (including static/content submodules).")
-  p_push.add_argument("--git-base", default=GIT_BASE, help=f"Base gitland directory (default: {GIT_BASE})")
-  p_push.add_argument("--group", action="append", dest="groups", help="Filter by group/org (repeatable)")
-  p_push.add_argument("--repo", action="append", dest="repos", help="Filter by repo name, group/repo, or path (repeatable)")
-  p_push.add_argument("-m", "--message", default=None, help="Commit message (default: contextual)")
-  p_push.add_argument("--dry-run", action="store_true", help="Inspect and print planned actions without modifying repos")
-  p_push.add_argument("--no-fetch", action="store_true", help="Skip git fetch before comparing with upstream")
-  p_push.add_argument("--no-rebase", action="store_true", help="Do not rebase if diverged from upstream")
-  p_push.add_argument("--one-by-one", action="store_true", help="Push pending commits one by one")
-  p_push.add_argument("--skip-untracked", action="store_true", help="Do not stage untracked files")
-  p_push.add_argument("--include-themes", action="store_true", help="Also commit/push themes/ submodule if dirty")
+  _add_push_args(p_push)
+
+  p_push_all = sub.add_parser("push-all", help="Commit and push all website and regular repos (including doc_curation).")
+  _add_push_args(p_push_all)
 
   p_status = sub.add_parser("status-websites", help="Dry-run status summary across website repos and submodules.")
-  p_status.add_argument("--git-base", default=GIT_BASE)
-  p_status.add_argument("--group", action="append", dest="groups")
-  p_status.add_argument("--repo", action="append", dest="repos")
+  _add_repo_filter_args(p_status)
   p_status.add_argument("--no-fetch", action="store_true")
+
+  p_status_all = sub.add_parser("status-all", help="Dry-run status summary across all website and regular repos.")
+  _add_repo_filter_args(p_status_all)
+  p_status_all.add_argument("--no-fetch", action="store_true")
 
   p_one = sub.add_parser("push-one-by-one", help="Push pending commits in a repo one by one.")
   p_one.add_argument("repo_path", help="Path to git repository or submodule")
@@ -1077,8 +1221,9 @@ def main(argv: list[str] | None = None) -> int:
   parser = _build_arg_parser()
   args = parser.parse_args(argv)
 
-  if args.command == "push-websites":
-    results = push_all_websites(
+  if args.command in ("push-websites", "push-all"):
+    fn = push_all_websites if args.command == "push-websites" else push_all_repos
+    results = fn(
       git_base=args.git_base,
       groups=args.groups,
       repos=args.repos,
@@ -1094,8 +1239,9 @@ def main(argv: list[str] | None = None) -> int:
     has_errors = any(r.status in ("error", "conflict") for r in results)
     return 1 if has_errors else 0
 
-  if args.command == "status-websites":
-    results = push_all_websites(
+  if args.command in ("status-websites", "status-all"):
+    fn = push_all_websites if args.command == "status-websites" else push_all_repos
+    results = fn(
       git_base=args.git_base,
       groups=args.groups,
       repos=args.repos,
