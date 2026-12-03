@@ -12,6 +12,17 @@ import pytest
 SCRIPT_PATH = Path(__file__).resolve().parent.parent / "scripts" / "github_helper.py"
 
 
+@pytest.fixture(autouse=True)
+def _isolated_git_env(monkeypatch):
+  """Isolate git identity and ignore host ~/.gitconfig so tests match clean CI runners."""
+  monkeypatch.setenv("GIT_AUTHOR_NAME", "Test User")
+  monkeypatch.setenv("GIT_AUTHOR_EMAIL", "test@example.com")
+  monkeypatch.setenv("GIT_COMMITTER_NAME", "Test User")
+  monkeypatch.setenv("GIT_COMMITTER_EMAIL", "test@example.com")
+  monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+  monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+
 def _load_helper():
   import sys
   spec = importlib.util.spec_from_file_location("github_helper", SCRIPT_PATH)
@@ -221,3 +232,28 @@ def test_staged_and_unstaged_deleted_directories(tmp_path: Path):
   assert res.pushed is True
   assert _git(work, "status", "--porcelain") == ""
   assert _git(work, "rev-parse", "HEAD") == _git(bare, "rev-parse", "content")
+
+
+def test_refuses_behind_or_rewinding_submodule_gitlink(tmp_path: Path):
+  gh = _load_helper()
+  sub_work, sub_bare = _init_repo_with_remote(tmp_path, "sub", branch="master")
+  parent_work, _ = _init_repo_with_remote(tmp_path, "parent", branch="master")
+  _git(parent_work, "submodule", "add", "-b", "master", str(sub_bare), "sub")
+  _git(parent_work, "commit", "-m", "Add sub")
+  _git(parent_work, "push", "origin", "master")
+
+  # Advance submodule, push, and update parent to newer submodule SHA
+  (sub_work / "v2.md").write_text("v2\n", encoding="utf-8")
+  _git(sub_work, "add", "v2.md")
+  _git(sub_work, "commit", "-m", "v2")
+  _git(sub_work, "push", "origin", "master")
+  _git(parent_work / "sub", "pull", "--ff-only", "origin", "master")
+  _git(parent_work, "add", "sub")
+  _git(parent_work, "commit", "-m", "Bump sub to v2")
+  _git(parent_work, "push", "origin", "master")
+
+  # Reset the submodule checkout back by 1 commit (simulating an unpulled/stale submodule)
+  _git(parent_work / "sub", "reset", "--hard", "HEAD~1")
+  res = gh.commit_and_push_repo(str(parent_work), fetch=False)
+  assert res.status == "clean"
+  assert any("Skipping submodule gitlink 'sub'" in w for w in res.warnings)

@@ -56,7 +56,7 @@ jobs:
     - name: Test bare wheel with pytest
       run: |
         pip install pytest
-        pytest tests/filehelper_test.py tests/gmail_test.py tests/scraping_test.py tests/optional_deps_test.py
+        pytest tests/filehelper_test.py tests/github_helper_test.py tests/gmail_test.py tests/scraping_test.py tests/optional_deps_test.py
     - name: Test with pytest
       run: |
         # Extras-only deps used directly by tests/social_test.py or optional integrations:

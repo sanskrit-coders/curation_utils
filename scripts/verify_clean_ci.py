@@ -99,7 +99,12 @@ def main() -> int:
         for w in check_sister_repos():
             print(f"WARNING [sister-repo]: {w}")
 
-    clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    clean_env = {
+        k: v for k, v in os.environ.items()
+        if k not in ("PYTHONPATH", "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL")
+    }
+    clean_env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    clean_env["GIT_CONFIG_NOSYSTEM"] = "1"
     tmp_ctx = tempfile.TemporaryDirectory(prefix="curation_utils_ci_") if args.venv_dir is None else None
     try:
         work_dir = pathlib.Path(tmp_ctx.name) if tmp_ctx else args.venv_dir.resolve()
@@ -122,6 +127,7 @@ def main() -> int:
         _run([
             vpy, "-m", "pytest",
             "tests/filehelper_test.py",
+            "tests/github_helper_test.py",
             "tests/gmail_test.py",
             "tests/scraping_test.py",
             "tests/optional_deps_test.py",

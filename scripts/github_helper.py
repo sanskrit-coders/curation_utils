@@ -539,7 +539,7 @@ def commit_and_push_repo(
         res.warnings.append(f"Skipping uninitialized submodule gitlink '{path}'")
         continue
       if not dry_run:
-        synced, reason = _is_submodule_synced_with_remote(sub_full)
+        synced, reason = _is_submodule_synced_with_remote(sub_full, parent_repo=repo_path, sub_rel_path=path)
         if not synced:
           blocked_submodules.add(path)
           res.warnings.append(f"Skipping submodule gitlink '{path}' ({reason})")
@@ -725,8 +725,12 @@ def commit_and_push_repo(
   return res
 
 
-def _is_submodule_synced_with_remote(sub_path: str) -> tuple[bool, str | None]:
-  """Check whether an initialized submodule is clean (ignoring junk) and has 0 unpushed commits."""
+def _is_submodule_synced_with_remote(
+  sub_path: str,
+  parent_repo: str | None = None,
+  sub_rel_path: str | None = None,
+) -> tuple[bool, str | None]:
+  """Check whether an initialized submodule is clean, synced (ahead=0, behind=0), and non-rewinding."""
   if not _is_git_repo_root(sub_path):
     return True, None
   branch, remote, upstream = _get_branch_and_remote(sub_path)
@@ -736,8 +740,23 @@ def _is_submodule_synced_with_remote(sub_path: str) -> tuple[bool, str | None]:
   if not target_ref:
     return False, "no remote tracking ref"
   counts = _get_ahead_behind(sub_path, target_ref)
-  if counts and counts[0] > 0:
-    return False, f"ahead by {counts[0]} commit(s)"
+  if counts:
+    ahead, behind = counts
+    if ahead > 0:
+      return False, f"ahead by {ahead} commit(s)"
+    if behind > 0:
+      return False, f"behind {target_ref} by {behind} commit(s)"
+  if parent_repo and sub_rel_path:
+    parent_link = _run_git(parent_repo, ["rev-parse", f"HEAD:{sub_rel_path}"])
+    sub_head = _run_git(sub_path, ["rev-parse", "HEAD"])
+    if parent_link.returncode == 0 and sub_head.returncode == 0:
+      p_sha = parent_link.stdout.strip()
+      s_sha = sub_head.stdout.strip()
+      if p_sha != s_sha:
+        # Refuse if staging sub_head would rewind parent's submodule pointer backwards.
+        is_anc = _run_git(sub_path, ["merge-base", "--is-ancestor", s_sha, p_sha])
+        if is_anc.returncode == 0:
+          return False, f"would rewind parent gitlink from {p_sha[:8]} to {s_sha[:8]}"
   entries = _get_git_status_entries(sub_path, ignore_submodules_dirty=True)
   real_dirty = [p for xy, p, _ in entries if not (xy == "??" and _is_ignored_junk(p))]
   if real_dirty:
