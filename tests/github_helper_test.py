@@ -187,8 +187,13 @@ def test_get_all_repo_paths_includes_doc_curation_and_dicts(tmp_path: Path):
   site_repo.mkdir(parents=True)
   _git(site_repo, "init", "-q")
 
+  vvasuki_extra = tmp_path / "vvasuki-git" / "extra_repo"
+  vvasuki_extra.mkdir(parents=True)
+  _git(vvasuki_extra, "init", "-q")
+
   all_paths = gh.get_all_repo_paths(git_base=str(tmp_path))
   assert str(doc_cur) in all_paths
   assert str(dicts_repo) in all_paths
   assert str(site_repo) in all_paths
+  assert str(vvasuki_extra) in all_paths
   assert str(doc_cur) not in gh.get_website_repo_paths(git_base=str(tmp_path))

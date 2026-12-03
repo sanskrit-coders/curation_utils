@@ -95,9 +95,12 @@ reg_repos = {
     "db-interface",
     "diff_san",
     "doc_curation",
+    "jetbrains_san",
     "rss-feeds",
     "sanskrit_data",
+    "tadeva-maNipravALa-ocr",
     "video_curation",
+    "vscode_san",
   ],
   "sanskrit": [
     "ashtadhyayi_com_transforms",
@@ -106,6 +109,7 @@ reg_repos = {
     "raw_etexts_private",
     "sanskrit-documents-dump",
     "telugu-texts",
+    "whatisindia_inscriptions_dump",
   ],
   "jyotisham": ["jyotisha"],
   "subhAshita": [
@@ -127,8 +131,10 @@ reg_repos = {
     "dict-tools", "dict-curation", "dsal-scraper", "osx-sanskrit",
   ],
   "indic-transliteration": [
+    "detect.js",
     "indic_transliteration_py",
     "indic_transliteration_scala",
+    "keyman-keyboards",
     "m17n-db-indic",
     "sanscript.js",
     "sanskrit-fonts",
@@ -362,7 +368,7 @@ def _collect_repo_paths_from_dict(
   git_base: str = GIT_BASE,
   groups: Iterable[str] | None = None,
   repos: Iterable[str] | None = None,
-  include_vishvasa_scan: bool = False,
+  scan_groups: Iterable[str] = (),
 ) -> list[str]:
   """Resolve existing local repository paths from a group->repos dictionary."""
   group_filter = {LOCAL_GROUP_DIRS.get(g, g) for g in groups} if groups else None
@@ -392,12 +398,12 @@ def _collect_repo_paths_from_dict(
       path = get_local_repo_path(group, repo, git_base=git_base)
       _add_candidate(local_group, repo, path)
 
-  if include_vishvasa_scan:
-    vishvasa_dir = os.path.join(git_base, "vishvAsa")
-    if os.path.isdir(vishvasa_dir) and (not group_filter or "vishvAsa" in group_filter):
-      for entry in sorted(os.listdir(vishvasa_dir)):
-        path = os.path.join(vishvasa_dir, entry)
-        _add_candidate("vishvAsa", entry, path)
+  for scan_group in scan_groups:
+    scan_dir = os.path.join(git_base, scan_group)
+    if os.path.isdir(scan_dir) and (not group_filter or scan_group in group_filter):
+      for entry in sorted(os.listdir(scan_dir)):
+        path = os.path.join(scan_dir, entry)
+        _add_candidate(scan_group, entry, path)
 
   if raw_repo_filters:
     filter_set = set(raw_repo_filters)
@@ -424,7 +430,7 @@ def get_website_repo_paths(
     git_base=git_base,
     groups=groups,
     repos=repos,
-    include_vishvasa_scan=include_vishvasa_scan,
+    scan_groups=("vishvAsa",) if include_vishvasa_scan else (),
   )
 
 
@@ -433,8 +439,9 @@ def get_all_repo_paths(
   groups: Iterable[str] | None = None,
   repos: Iterable[str] | None = None,
   include_vishvasa_scan: bool = True,
+  include_vvasuki_git_scan: bool = True,
 ) -> list[str]:
-  """Resolve all website and regular curation/code repository paths (including doc_curation)."""
+  """Resolve all website and regular curation/code repository paths (including doc_curation and vvasuki-git)."""
   combined: dict[str, list[str]] = {}
   for src in (website_repos, reg_repos):
     for group, repo_list in src.items():
@@ -442,12 +449,17 @@ def get_all_repo_paths(
       for r in repo_list:
         if r not in combined[group]:
           combined[group].append(r)
+  scan_groups: list[str] = []
+  if include_vishvasa_scan:
+    scan_groups.append("vishvAsa")
+  if include_vvasuki_git_scan:
+    scan_groups.append("vvasuki-git")
   return _collect_repo_paths_from_dict(
     combined,
     git_base=git_base,
     groups=groups,
     repos=repos,
-    include_vishvasa_scan=include_vishvasa_scan,
+    scan_groups=scan_groups,
   )
 
 
