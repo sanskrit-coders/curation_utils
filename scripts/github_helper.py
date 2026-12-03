@@ -288,7 +288,7 @@ def _get_submodule_paths(repo_path: str | os.PathLike) -> set[str]:
 
 def _get_branch_and_remote(repo_path: str | os.PathLike) -> tuple[str | None, str | None, str | None]:
   """Return ``(branch, remote, upstream_ref)``; ``branch`` is None if detached."""
-  br = _run_git(repo_path, ["rev-parse", "--abbrev-ref", "HEAD"])
+  br = _run_git(repo_path, ["symbolic-ref", "--short", "-q", "HEAD"])
   if br.returncode != 0:
     return None, None, None
   branch = br.stdout.strip()
@@ -490,8 +490,14 @@ def commit_and_push_repo(
     return res
 
   entries = _get_git_status_entries(repo_path, ignore_submodules_dirty=True)
+  has_head = _run_git(repo_path, ["rev-parse", "--verify", "--quiet", "HEAD"]).returncode == 0
+  if not has_head and not entries:
+    res.status = "clean"
+    res.warnings.append("Empty unborn repository (no commits)")
+    return res
+
   submodule_paths = _get_submodule_paths(repo_path)
-  blocked_submodules = blocked_submodules or set()
+  blocked_submodules = set(blocked_submodules or set())
 
   to_stage: list[str] = []
   has_unmerged = False
@@ -511,6 +517,17 @@ def commit_and_push_repo(
       if path in blocked_submodules:
         res.warnings.append(f"Skipping submodule gitlink '{path}' (submodule not clean/pushed)")
         continue
+      sub_full = os.path.join(repo_path, path)
+      if not _is_git_repo_root(sub_full):
+        blocked_submodules.add(path)
+        res.warnings.append(f"Skipping uninitialized submodule gitlink '{path}'")
+        continue
+      if not dry_run:
+        synced, reason = _is_submodule_synced_with_remote(sub_full)
+        if not synced:
+          blocked_submodules.add(path)
+          res.warnings.append(f"Skipping submodule gitlink '{path}' ({reason})")
+          continue
       to_stage.append(path)
       has_unstaged_or_staged_non_submodule = True
       continue
