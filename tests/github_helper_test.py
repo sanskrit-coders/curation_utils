@@ -197,3 +197,27 @@ def test_get_all_repo_paths_includes_doc_curation_and_dicts(tmp_path: Path):
   assert str(site_repo) in all_paths
   assert str(vvasuki_extra) in all_paths
   assert str(doc_cur) not in gh.get_website_repo_paths(git_base=str(tmp_path))
+
+
+def test_staged_and_unstaged_deleted_directories(tmp_path: Path):
+  import shutil
+  gh = _load_helper()
+  work, bare = _init_repo_with_remote(tmp_path, "delrepo", branch="content")
+  (work / "dir_staged").mkdir()
+  (work / "dir_staged" / "a.md").write_text("a\n", encoding="utf-8")
+  (work / "dir_unstaged").mkdir()
+  (work / "dir_unstaged" / "b.md").write_text("b\n", encoding="utf-8")
+  _git(work, "add", "dir_staged", "dir_unstaged")
+  _git(work, "commit", "-m", "Add dirs")
+  _git(work, "push", "origin", "content")
+
+  # Staged deletion of an entire directory (leaves `D  dir_staged/a.md`, dir gone from disk)
+  _git(work, "rm", "-r", "dir_staged")
+  # Unstaged deletion of an entire directory (leaves ` D dir_unstaged/b.md`, dir gone from disk)
+  shutil.rmtree(work / "dir_unstaged")
+
+  res = gh.commit_and_push_repo(str(work), commit_message="Delete dirs")
+  assert res.status == "updated"
+  assert res.pushed is True
+  assert _git(work, "status", "--porcelain") == ""
+  assert _git(work, "rev-parse", "HEAD") == _git(bare, "rev-parse", "content")

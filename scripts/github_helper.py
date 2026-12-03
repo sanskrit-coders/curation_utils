@@ -511,10 +511,12 @@ def commit_and_push_repo(
   submodule_paths = _get_submodule_paths(repo_path)
   blocked_submodules = set(blocked_submodules or set())
 
-  to_stage: list[str] = []
+  to_commit: list[str] = []
+  to_add_files: list[str] = []
+  to_add_deleted: list[str] = []
+  to_remove_ad: list[str] = []
   has_unmerged = False
   has_ad_entries = False
-  has_unstaged_or_staged_non_submodule = False
 
   for xy, path, orig_path in entries:
     if "U" in xy or xy in ("AA", "DD"):
@@ -524,6 +526,8 @@ def commit_and_push_repo(
     if xy == "AD":
       has_ad_entries = True
       res.warnings.append(f"Stale AD index entry detected: {path}")
+      to_remove_ad.append(path)
+      continue
 
     if path in submodule_paths:
       if path in blocked_submodules:
@@ -540,8 +544,8 @@ def commit_and_push_repo(
           blocked_submodules.add(path)
           res.warnings.append(f"Skipping submodule gitlink '{path}' ({reason})")
           continue
-      to_stage.append(path)
-      has_unstaged_or_staged_non_submodule = True
+      to_add_files.append(path)
+      to_commit.append(path)
       continue
 
     if xy == "??":
@@ -558,11 +562,17 @@ def commit_and_push_repo(
         res.warnings.append(f"Skipping oversized file (>99 MB): {path}")
         continue
 
-    to_stage.append(path)
+    if xy == "??":
+      to_add_files.append(path)
+    elif xy[1] == "D":
+      to_add_deleted.append(path)
+    elif xy[1] != " ":
+      to_add_files.append(path)
+    # Note: entries with xy[1] == " " (like "D ", "M ", "A ", "R ") are already staged.
+
+    to_commit.append(path)
     if orig_path:
-      to_stage.append(orig_path)
-    if xy != "??":
-      has_unstaged_or_staged_non_submodule = True
+      to_commit.append(orig_path)
 
   if has_unmerged:
     res.status = "conflict"
@@ -584,35 +594,49 @@ def commit_and_push_repo(
     res.warnings.append(f"No upstream branch for '{branch}'; will push with -u {remote} {branch}")
 
   if dry_run:
-    res.committed_files = to_stage
-    res.ahead_after = res.ahead_before + (1 if to_stage else 0)
+    res.committed_files = to_commit
+    res.ahead_after = res.ahead_before + (1 if to_commit else 0)
     res.behind_after = res.behind_before
-    if to_stage or res.ahead_before > 0 or res.behind_before > 0 or target_ref is None:
+    if to_commit or res.ahead_before > 0 or res.behind_before > 0 or target_ref is None:
       res.status = "dry_run"
     else:
       res.status = "clean"
     return res
 
-  if to_stage:
-    # Stage only selected paths (never sweeping excluded __pycache__ or blocked submodules).
-    add_res = _run_git_with_pathspec(repo_path, ["add", "-A"], to_stage)
+  if to_remove_ad:
+    rm_res = _run_git_with_pathspec(repo_path, ["rm", "--cached", "--ignore-unmatch"], to_remove_ad)
+    if rm_res.returncode != 0:
+      res.status = "error"
+      res.error = f"git rm --cached failed: {rm_res.stderr.decode('utf-8', errors='replace').strip()}"
+      return res
+
+  if to_add_files:
+    add_res = _run_git_with_pathspec(repo_path, ["add"], to_add_files)
     if add_res.returncode != 0:
       res.status = "error"
       res.error = f"git add failed: {add_res.stderr.decode('utf-8', errors='replace').strip()}"
       return res
 
-    # Verify something is actually staged (e.g., if only skipped AD or unchanged).
+  if to_add_deleted:
+    del_res = _run_git_with_pathspec(repo_path, ["add", "-u"], to_add_deleted)
+    if del_res.returncode != 0:
+      res.status = "error"
+      res.error = f"git add -u failed: {del_res.stderr.decode('utf-8', errors='replace').strip()}"
+      return res
+
+  if to_commit:
+    # Verify something is actually staged before committing.
     diff_staged = _run_git(repo_path, ["diff", "--cached", "--quiet"])
     if diff_staged.returncode == 1:
       msg = commit_message or _default_commit_message(repo_path, role=role)
-      commit_res = _run_git_with_pathspec(repo_path, ["commit", "--only", "-m", msg], to_stage)
+      commit_res = _run_git_with_pathspec(repo_path, ["commit", "--only", "-m", msg], to_commit)
       if commit_res.returncode != 0:
         stderr_txt = commit_res.stderr.decode("utf-8", errors="replace").strip()
         stdout_txt = commit_res.stdout.decode("utf-8", errors="replace").strip()
         res.status = "error"
         res.error = f"git commit failed: {stderr_txt or stdout_txt}"
         return res
-      res.committed_files = to_stage
+      res.committed_files = to_commit
 
   # Re-check cleanliness before any fast-forward/rebase (never use --autostash).
   remaining = _get_git_status_entries(repo_path, ignore_submodules_dirty=True)
