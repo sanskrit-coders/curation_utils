@@ -59,7 +59,8 @@ class ArchiveItem(object):
 
   def delete_matching(self, pattern, dry_run=False):
     files_to_delete = []
-    for file_id, details in self.item_files_dict.items():
+    file_ids = list(self.item_files_dict.keys()) if hasattr(self, "item_files_dict") else self.original_item_file_names
+    for file_id in file_ids:
       if regex.fullmatch(pattern, file_id) is not None:
         files_to_delete.append(file_id)
     
@@ -135,7 +136,8 @@ class ArchiveItem(object):
     # Alternate glob file patterns - **/* for recursion.
     file_paths = []
     for file_pattern in file_patterns:
-      file_paths = [str(p) for p in Path(self.repo_base).glob(file_pattern)]
+      file_paths.extend(str(p) for p in Path(self.repo_base).glob(file_pattern) if p.is_file())
+    file_paths = sorted(set(file_paths))
     self.update_with_files(file_paths=file_paths, overwrite_all=overwrite_all, dry_run=dry_run)
 
   def download_original_files(self, destination_dir, file_prefix="", skip_existing=True):
