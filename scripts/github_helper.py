@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 import itertools
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -56,6 +57,7 @@ website_repos = {
     "dyugangaa",
     "dyumatsyAH",
     "english",
+    "epigraphy",
     "gItam_vaiShNavam",
     "image-pub",
     "jyotiSham",
@@ -1207,6 +1209,354 @@ def push_commits_one_by_one(repo_path, remote_name=None, branch_name=None, dry_r
   return True
 
 
+DEFAULT_ACTION_UPGRADES: tuple[tuple[str, str], ...] = (
+  (r"actions/checkout@(?:master|v[1-6])", "actions/checkout@v7"),
+  (r"actions/setup-python@v[1-6]", "actions/setup-python@v7"),
+  (r"actions/setup-node@v[1-6]", "actions/setup-node@v7"),
+  (r"actions/setup-java@v[3-5]", "actions/setup-java@v6"),
+  (r"actions/github-script@v[1-8]", "actions/github-script@v9"),
+  (r"actions/upload-artifact@v[1-6]", "actions/upload-artifact@v7"),
+  (r"actions/download-artifact@v[1-7]", "actions/download-artifact@v8"),
+  (r"peaceiris/actions-gh-pages@v[1-3]", "peaceiris/actions-gh-pages@v4"),
+  (r"peaceiris/actions-hugo@v[1-2]", "peaceiris/actions-hugo@v3"),
+  (r"rlespinasse/github-slug-action@v[1-3](?:\.x|\.\d+)*", "rlespinasse/github-slug-action@v4"),
+  (r"tj-actions/changed-files@v(?:[1-3]?\d|4[0-6])", "tj-actions/changed-files@v47"),
+  (r"gradle/actions/setup-gradle@v[1-5]", "gradle/actions/setup-gradle@v6"),
+  (r"webfactory/ssh-agent@v0\.[0-9]\.\d+", "webfactory/ssh-agent@v0.10.0"),
+)
+
+_USES_LINE_RE = re.compile(r"^([ \t]*-?[ \t]*uses:[ \t]*)(\S+)(.*)$")
+_HUGO_VER_LINE_RE = re.compile(r'^([ \t]*hugo-version:[ \t]*["\']?)([0-9]+\.[0-9]+\.[0-9]+)(["\']?.*)$')
+
+
+@dataclass
+class WorkflowAuditReport:
+  repo_count: int = 0
+  workflow_file_count: int = 0
+  action_counts: dict[str, int] = field(default_factory=dict)
+  hugo_version_counts: dict[str, int] = field(default_factory=dict)
+  outdated_files: dict[str, list[str]] = field(default_factory=dict)
+
+
+@dataclass
+class WorkflowUpgradeResult:
+  repo_path: str
+  branch: str | None = None
+  status: str = "clean"  # clean | dry_run | updated | pushed | skipped | error
+  changed_files: list[str] = field(default_factory=list)
+  changes: list[str] = field(default_factory=list)
+  commit_sha: str | None = None
+  error: str | None = None
+
+
+def _iter_workflow_files(repo_dir: str) -> list[str]:
+  wf_dir = os.path.join(repo_dir, ".github", "workflows")
+  if not os.path.isdir(wf_dir):
+    return []
+  return [
+    os.path.join(wf_dir, fn)
+    for fn in sorted(os.listdir(wf_dir))
+    if fn.endswith((".yml", ".yaml")) and os.path.isfile(os.path.join(wf_dir, fn))
+  ]
+
+
+def _group_workflow_repo_dirs(repo_paths: Iterable[str]) -> list[list[str]]:
+  """Group git repo directories with workflows by parent repo in static -> content -> parent order."""
+  groups: list[list[str]] = []
+  seen: set[str] = set()
+  for repo_path in repo_paths:
+    site_dirs: list[str] = []
+    for sub in ("static", "content", ""):
+      d = os.path.join(repo_path, sub) if sub else repo_path
+      real = os.path.realpath(d)
+      if real in seen or not _is_git_repo_root(d):
+        continue
+      if _iter_workflow_files(d):
+        seen.add(real)
+        site_dirs.append(d)
+    if site_dirs:
+      groups.append(site_dirs)
+  return groups
+
+
+def transform_workflow_text(
+  text: str,
+  *,
+  action_upgrades: Iterable[tuple[str, str]] = DEFAULT_ACTION_UPGRADES,
+  hugo_version: str | None = None,
+  replacements: Iterable[tuple[str, str]] = (),
+) -> tuple[str, list[str]]:
+  """Apply action upgrades, optional Hugo version bump, and literal replacements to a workflow YAML."""
+  compiled = [(re.compile(f"^{pat}$"), repl) for pat, repl in action_upgrades]
+  literal_repls = list(replacements)
+  changes: list[str] = []
+  out_lines: list[str] = []
+
+  for line in text.splitlines(keepends=True):
+    eol = ""
+    if line.endswith("\r\n"):
+      body, eol = line[:-2], "\r\n"
+    elif line.endswith("\n"):
+      body, eol = line[:-1], "\n"
+    else:
+      body = line
+
+    stripped = body.lstrip()
+    if not stripped.startswith("#"):
+      m_use = _USES_LINE_RE.match(body)
+      if m_use:
+        prefix, action, suffix = m_use.groups()
+        new_action = action
+        for pat_re, repl in compiled:
+          if pat_re.match(new_action):
+            new_action = repl
+            break
+        if new_action != action:
+          changes.append(f"{action} -> {new_action}")
+          body = f"{prefix}{new_action}{suffix}"
+      elif hugo_version:
+        m_hugo = _HUGO_VER_LINE_RE.match(body)
+        if m_hugo:
+          prefix, old_ver, suffix = m_hugo.groups()
+          if old_ver != hugo_version:
+            changes.append(f"hugo-version {old_ver} -> {hugo_version}")
+            body = f"{prefix}{hugo_version}{suffix}"
+
+      for old_s, new_s in literal_repls:
+        if old_s in body:
+          body = body.replace(old_s, new_s)
+          changes.append(f"{old_s} -> {new_s}")
+
+    out_lines.append(body + eol)
+
+  return "".join(out_lines), changes
+
+
+def audit_workflows(
+  repo_paths: Iterable[str],
+  *,
+  action_upgrades: Iterable[tuple[str, str]] = DEFAULT_ACTION_UPGRADES,
+  hugo_version: str | None = None,
+  replacements: Iterable[tuple[str, str]] = (),
+) -> WorkflowAuditReport:
+  """Audit GitHub Actions workflows across repositories and initialized submodules."""
+  report = WorkflowAuditReport()
+  for site_dirs in _group_workflow_repo_dirs(repo_paths):
+    for repo_dir in site_dirs:
+      report.repo_count += 1
+      for wf_path in _iter_workflow_files(repo_dir):
+        report.workflow_file_count += 1
+        txt = Path(wf_path).read_text(encoding="utf-8", errors="replace")
+        for line in txt.splitlines():
+          if line.lstrip().startswith("#"):
+            continue
+          m_use = _USES_LINE_RE.match(line)
+          if m_use:
+            act = m_use.group(2)
+            report.action_counts[act] = report.action_counts.get(act, 0) + 1
+          m_hugo = _HUGO_VER_LINE_RE.match(line)
+          if m_hugo:
+            ver = m_hugo.group(2)
+            report.hugo_version_counts[ver] = report.hugo_version_counts.get(ver, 0) + 1
+        new_txt, changes = transform_workflow_text(
+          txt,
+          action_upgrades=action_upgrades,
+          hugo_version=hugo_version,
+          replacements=replacements,
+        )
+        if new_txt != txt:
+          report.outdated_files[wf_path] = changes
+  return report
+
+
+def format_workflow_audit(report: WorkflowAuditReport, git_base: str = GIT_BASE) -> str:
+  lines = [
+    f"Workflow audit: repos={report.repo_count}, files={report.workflow_file_count}, outdated={len(report.outdated_files)}"
+  ]
+  if report.action_counts:
+    lines.append("Actions:")
+    for act, cnt in sorted(report.action_counts.items()):
+      lines.append(f"  {cnt:4d}  {act}")
+  if report.hugo_version_counts:
+    lines.append("Hugo versions:")
+    for ver, cnt in sorted(report.hugo_version_counts.items()):
+      lines.append(f"  {cnt:4d}  {ver}")
+  if report.outdated_files:
+    lines.append("Outdated workflow files:")
+    for path, changes in sorted(report.outdated_files.items()):
+      rel = os.path.relpath(path, git_base) if path.startswith(git_base) else path
+      uniq = ", ".join(dict.fromkeys(changes))
+      lines.append(f"  {rel}: {uniq}")
+  return "\n".join(lines)
+
+
+def _upgrade_workflow_repo_dir(
+  repo_dir: str,
+  *,
+  action_upgrades: Iterable[tuple[str, str]] = DEFAULT_ACTION_UPGRADES,
+  hugo_version: str | None = None,
+  replacements: Iterable[tuple[str, str]] = (),
+  apply: bool = False,
+  push: bool = False,
+  fetch: bool = True,
+  allow_ahead: bool = False,
+  commit_message: str | None = None,
+) -> WorkflowUpgradeResult:
+  branch, remote, upstream = _get_branch_and_remote(repo_dir)
+  res = WorkflowUpgradeResult(repo_path=repo_dir, branch=branch)
+
+  planned: list[tuple[str, str, list[str]]] = []
+  for wf_path in _iter_workflow_files(repo_dir):
+    txt = Path(wf_path).read_text(encoding="utf-8", errors="replace")
+    new_txt, changes = transform_workflow_text(
+      txt,
+      action_upgrades=action_upgrades,
+      hugo_version=hugo_version,
+      replacements=replacements,
+    )
+    if new_txt != txt:
+      planned.append((wf_path, new_txt, changes))
+
+  if not planned:
+    res.status = "clean"
+    return res
+
+  res.changed_files = [os.path.relpath(p, repo_dir) for p, _, _ in planned]
+  for _, _, ch in planned:
+    res.changes.extend(ch)
+
+  if not apply:
+    res.status = "dry_run"
+    return res
+
+  if push:
+    if not branch or not remote:
+      res.status = "error"
+      res.error = "Detached HEAD or missing remote"
+      return res
+    wf_status = _run_git(repo_dir, ["status", "--porcelain", "--", ".github/workflows"]).stdout.strip()
+    if wf_status:
+      res.status = "error"
+      res.error = "Uncommitted changes already exist under .github/workflows"
+      return res
+    if fetch:
+      f_res = _run_git(repo_dir, ["fetch", remote, branch])
+      if f_res.returncode != 0:
+        res.status = "error"
+        res.error = f"git fetch {remote} {branch} failed: {f_res.stderr.strip()}"
+        return res
+    target_ref = upstream or _get_remote_default_ref(repo_dir, remote, branch)
+    if target_ref:
+      counts = _get_ahead_behind(repo_dir, target_ref)
+      if counts:
+        ahead, behind = counts
+        if ahead > 0 and not allow_ahead:
+          res.status = "error"
+          res.error = f"Branch is ahead of {target_ref} by {ahead} commit(s); pass --allow-ahead to push"
+          return res
+        if behind > 0:
+          entries = _get_git_status_entries(repo_dir, ignore_submodules_dirty=True)
+          dirty_tracked = [p for xy, p, _ in entries if xy != "??"]
+          if dirty_tracked:
+            res.status = "error"
+            res.error = f"Behind {target_ref} by {behind} commit(s) with dirty tracked files"
+            return res
+          ff = _run_git(repo_dir, ["merge", "--ff-only", target_ref])
+          if ff.returncode != 0:
+            res.status = "error"
+            res.error = f"git merge --ff-only {target_ref} failed: {ff.stderr.strip()}"
+            return res
+
+  for wf_path, new_txt, _ in planned:
+    Path(wf_path).write_text(new_txt, encoding="utf-8")
+
+  if not push:
+    res.status = "updated"
+    return res
+
+  msg = commit_message or (
+    f"Upgrade Hugo to {hugo_version} in GitHub Actions workflows"
+    if hugo_version and not action_upgrades
+    else "Upgrade GitHub Actions workflows"
+  )
+  c_res = _run_git(repo_dir, ["commit", "--only", "-m", msg, "--", *res.changed_files])
+  if c_res.returncode != 0:
+    res.status = "error"
+    res.error = f"git commit failed: {c_res.stderr.strip() or c_res.stdout.strip()}"
+    return res
+
+  p_res = _run_git(repo_dir, ["push", remote, branch])
+  if p_res.returncode != 0:
+    res.status = "error"
+    res.error = f"git push failed: {p_res.stderr.strip()}"
+    return res
+
+  res.commit_sha = _run_git(repo_dir, ["rev-parse", "--short", "HEAD"]).stdout.strip()
+  res.status = "pushed"
+  return res
+
+
+def upgrade_workflows(
+  repo_paths: Iterable[str],
+  *,
+  action_upgrades: Iterable[tuple[str, str]] = DEFAULT_ACTION_UPGRADES,
+  hugo_version: str | None = None,
+  replacements: Iterable[tuple[str, str]] = (),
+  apply: bool = False,
+  push: bool = False,
+  fetch: bool = True,
+  allow_ahead: bool = False,
+  commit_message: str | None = None,
+  max_workers: int = 8,
+) -> list[WorkflowUpgradeResult]:
+  """Upgrade workflow files across repos (static -> content -> parent sequentially per site)."""
+  site_groups = _group_workflow_repo_dirs(repo_paths)
+
+  def _process_group(dirs: list[str]) -> list[WorkflowUpgradeResult]:
+    return [
+      _upgrade_workflow_repo_dir(
+        d,
+        action_upgrades=action_upgrades,
+        hugo_version=hugo_version,
+        replacements=replacements,
+        apply=apply,
+        push=push,
+        fetch=fetch,
+        allow_ahead=allow_ahead,
+        commit_message=commit_message,
+      )
+      for d in dirs
+    ]
+
+  results: list[WorkflowUpgradeResult] = []
+  if max_workers <= 1 or len(site_groups) <= 1:
+    for grp in site_groups:
+      results.extend(_process_group(grp))
+  else:
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+      for grp_res in pool.map(_process_group, site_groups):
+        results.extend(grp_res)
+  return results
+
+
+def format_workflow_upgrade_summary(results: list[WorkflowUpgradeResult], git_base: str = GIT_BASE) -> str:
+  counts: dict[str, int] = {}
+  lines: list[str] = []
+  for r in results:
+    counts[r.status] = counts.get(r.status, 0) + 1
+    if r.status == "clean":
+      continue
+    rel = os.path.relpath(r.repo_path, git_base) if r.repo_path.startswith(git_base) else r.repo_path
+    uniq = ", ".join(dict.fromkeys(r.changes))
+    extra = f" ({r.commit_sha})" if r.commit_sha else ""
+    if r.error:
+      lines.append(f"  [{r.status}] {rel} ({r.branch or 'DETACHED'}): ERROR: {r.error}")
+    else:
+      lines.append(f"  [{r.status}] {rel} ({r.branch or 'DETACHED'}){extra}: {len(r.changed_files)} file(s) [{uniq}]")
+  header = "Summary: " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+  return "\n".join([header, *lines]) if lines else header
+
+
 def update_workflow_files(source_dir, file_path, base_dir="/home/vvasuki/gitland/vishvAsa"):
   src_file = os.path.join(base_dir, source_dir, file_path)
   for entry in os.listdir(base_dir):
@@ -1284,14 +1634,78 @@ def _build_arg_parser() -> argparse.ArgumentParser:
   p_pull = sub.add_parser("pull-all", help="Run git pull --recurse-submodules in submodule repos.")
   p_pull.add_argument("--sub-dir", action="append", dest="sub_dirs")
 
+  def _add_workflow_args(p: argparse.ArgumentParser) -> None:
+    _add_repo_filter_args(p)
+    p.add_argument("--scope", choices=("websites", "all"), default="websites", help="Repo set to scan (default: websites)")
+    p.add_argument("--hugo-version", default=None, help="Target Hugo version to enforce in workflows (e.g. 0.170.1)")
+    p.add_argument(
+      "--replace",
+      action="append",
+      default=[],
+      dest="replacements",
+      help="Additional literal replacement OLD=NEW on non-comment lines (repeatable)",
+    )
+    p.add_argument("--no-default-actions", action="store_true", help="Skip built-in Node 24 action version upgrades")
+
+  p_wf_audit = sub.add_parser("audit-workflows", help="Audit GitHub Actions workflows across website or all repos.")
+  _add_workflow_args(p_wf_audit)
+
+  p_wf_up = sub.add_parser("upgrade-workflows", help="Upgrade GitHub Actions versions/Hugo version across repos.")
+  _add_workflow_args(p_wf_up)
+  p_wf_up.add_argument("--apply", action="store_true", help="Write workflow edits to disk (default: dry-run)")
+  p_wf_up.add_argument("--push", action="store_true", help="Commit --only .github/workflows and push (implies --apply)")
+  p_wf_up.add_argument("--no-fetch", action="store_true", help="Skip git fetch before pushing")
+  p_wf_up.add_argument("--allow-ahead", action="store_true", help="Allow pushing even if branch already has unpushed commits")
+  p_wf_up.add_argument("-m", "--message", default=None, help="Commit message for workflow updates")
+  p_wf_up.add_argument("--workers", type=int, default=8, help="Max concurrent site workers (default: 8)")
+
   sub.add_parser("force-rebuild", help="Create empty commits across website repos to trigger CI rebuilds.")
   return parser
+
+
+def _parse_replacements(raw_items: Iterable[str]) -> list[tuple[str, str]]:
+  parsed: list[tuple[str, str]] = []
+  for item in raw_items:
+    if "=" not in item:
+      raise ValueError(f"Invalid --replace value (expected OLD=NEW): {item!r}")
+    old, new = item.split("=", 1)
+    parsed.append((old, new))
+  return parsed
 
 
 def main(argv: list[str] | None = None) -> int:
   _configure_logging()
   parser = _build_arg_parser()
   args = parser.parse_args(argv)
+
+  if args.command in ("audit-workflows", "upgrade-workflows"):
+    path_fn = get_website_repo_paths if args.scope == "websites" else get_all_repo_paths
+    paths = path_fn(git_base=args.git_base, groups=args.groups, repos=args.repos)
+    action_upgrades = () if args.no_default_actions else DEFAULT_ACTION_UPGRADES
+    repls = _parse_replacements(args.replacements)
+    if args.command == "audit-workflows":
+      report = audit_workflows(
+        paths,
+        action_upgrades=action_upgrades,
+        hugo_version=args.hugo_version,
+        replacements=repls,
+      )
+      print(format_workflow_audit(report, git_base=args.git_base))
+      return 0
+    results = upgrade_workflows(
+      paths,
+      action_upgrades=action_upgrades,
+      hugo_version=args.hugo_version,
+      replacements=repls,
+      apply=(args.apply or args.push),
+      push=args.push,
+      fetch=not args.no_fetch,
+      allow_ahead=args.allow_ahead,
+      commit_message=args.message,
+      max_workers=args.workers,
+    )
+    print(format_workflow_upgrade_summary(results, git_base=args.git_base))
+    return 1 if any(r.status == "error" for r in results) else 0
 
   if args.command in ("push-websites", "push-all"):
     fn = push_all_websites if args.command == "push-websites" else push_all_repos

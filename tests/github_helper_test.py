@@ -257,3 +257,71 @@ def test_refuses_behind_or_rewinding_submodule_gitlink(tmp_path: Path):
   res = gh.commit_and_push_repo(str(parent_work), fetch=False)
   assert res.status == "clean"
   assert any("Skipping submodule gitlink 'sub'" in w for w in res.warnings)
+
+
+def test_transform_workflow_text_upgrades_active_lines_only():
+  gh = _load_helper()
+  src = (
+    "steps:\n"
+    "  # uses: actions/checkout@master\n"
+    "  - uses: actions/checkout@master\n"
+    "  - uses: actions/setup-python@v5\n"
+    "  - uses: peaceiris/actions-hugo@v2\n"
+    "    with:\n"
+    '      hugo-version: "0.143.1"\n'
+    "  - uses: peaceiris/actions-gh-pages@v3\n"
+    "  - uses: actions/setup-java@v2\n"
+  )
+  out, changes = gh.transform_workflow_text(src, hugo_version="0.170.1")
+  assert "# uses: actions/checkout@master" in out
+  assert "- uses: actions/checkout@v7" in out
+  assert "- uses: actions/setup-python@v7" in out
+  assert "- uses: peaceiris/actions-hugo@v3" in out
+  assert 'hugo-version: "0.170.1"' in out
+  assert "- uses: peaceiris/actions-gh-pages@v4" in out
+  # setup-java@v2 is intentionally preserved (v3+ requires distribution)
+  assert "- uses: actions/setup-java@v2" in out
+  assert len(changes) == 5
+
+
+def test_audit_and_upgrade_workflows_commits_only_workflow_files(tmp_path: Path):
+  gh = _load_helper()
+  work, bare = _init_repo_with_remote(tmp_path, "wf_repo", branch="master")
+  wf_dir = work / ".github" / "workflows"
+  wf_dir.mkdir(parents=True)
+  wf_file = wf_dir / "build.yml"
+  wf_file.write_text(
+    "jobs:\n  b:\n    steps:\n      - uses: actions/checkout@v4\n      - uses: actions/setup-python@v5\n",
+    encoding="utf-8",
+  )
+  _git(work, "add", ".github/workflows/build.yml")
+  _git(work, "commit", "-m", "Add workflow")
+  _git(work, "push", "origin", "master")
+
+  # Create an unrelated dirty & staged file that must NOT be swept into the workflow commit
+  (work / "README.md").write_text("# modified locally\n", encoding="utf-8")
+  (work / "staged_note.txt").write_text("user staged work\n", encoding="utf-8")
+  _git(work, "add", "staged_note.txt")
+
+  rep = gh.audit_workflows([str(work)])
+  assert rep.repo_count == 1
+  assert rep.workflow_file_count == 1
+  assert len(rep.outdated_files) == 1
+
+  # Dry run leaves file unchanged
+  dry = gh.upgrade_workflows([str(work)], apply=False, push=False)
+  assert [r.status for r in dry] == ["dry_run"]
+  assert "actions/checkout@v4" in wf_file.read_text(encoding="utf-8")
+
+  # Apply + push commits ONLY .github/workflows/build.yml
+  pushed = gh.upgrade_workflows([str(work)], apply=True, push=True, max_workers=1)
+  assert [r.status for r in pushed] == ["pushed"]
+  assert "actions/checkout@v7" in wf_file.read_text(encoding="utf-8")
+  assert "actions/setup-python@v7" in wf_file.read_text(encoding="utf-8")
+  committed = _git(work, "show", "--name-only", "--pretty=format:", "HEAD").splitlines()
+  assert committed == [".github/workflows/build.yml"]
+  # Unrelated user edits remain intact in index/worktree
+  st = _git(work, "status", "--porcelain")
+  assert "A  staged_note.txt" in st
+  assert "M README.md" in st
+
