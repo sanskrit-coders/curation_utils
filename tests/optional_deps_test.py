@@ -18,6 +18,7 @@ BLOCKED_TOP_LEVELS = [
   "google.auth",
   "google.oauth2",
   "requests_oauthlib",
+  "telethon",
 ]
 
 IMPORTS_MUST_WORK = [
@@ -35,6 +36,7 @@ IMPORTS_MUST_WORK = [
   "curation_utils.social._oauth",
   "curation_utils.social.instagram",
   "curation_utils.social.linkedin",
+  "curation_utils.social.telegram",
   "curation_utils.social.x_post",
 ]
 

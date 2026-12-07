@@ -1,1 +1,1 @@
-"""Social publishing helpers (LinkedIn, X, Instagram) for curation_utils."""
+"""Social publishing & messaging helpers (LinkedIn, X, Instagram, Telegram) for curation_utils."""

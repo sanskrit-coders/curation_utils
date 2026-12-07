@@ -33,13 +33,34 @@ def default_tokens_toml() -> str:
     )
 
 
+def _extract_toml_section_text(raw: str, section: str) -> str:
+    """Slice lines belonging to `[section]` (and `[section.*]`) out of raw TOML text."""
+    lines: list[str] = []
+    in_section = False
+    prefix = f"{section}."
+    for line in raw.splitlines(keepends=True):
+        stripped = line.strip()
+        if stripped.startswith("[") and not stripped.startswith("[["):
+            header = stripped[1:].split("]", 1)[0].strip()
+            in_section = header == section or header.startswith(prefix)
+        if in_section:
+            lines.append(line)
+    return "".join(lines)
+
+
 def load_toml_section(section: str, tokens_toml: str | None = None) -> dict[str, Any]:
     """Read a table from `tokens.toml`, returning `{}` if the file or section is absent."""
     toml_path = os.path.expanduser(tokens_toml or default_tokens_toml())
     if not os.path.exists(toml_path):
         return {}
-    with open(toml_path, "rb") as handle:
-        data = tomllib.load(handle)
+    raw = Path(toml_path).read_text(encoding="utf-8")
+    try:
+        data = tomllib.loads(raw)
+    except tomllib.TOMLDecodeError:
+        snippet = _extract_toml_section_text(raw, section)
+        if not snippet:
+            return {}
+        data = tomllib.loads(snippet)
     val = data.get(section)
     return dict(val) if isinstance(val, Mapping) else {}
 
