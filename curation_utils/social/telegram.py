@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import datetime as dt
 import getpass
 import json
 import os
 from pathlib import Path
 import re
+import time
 from typing import Any, Mapping, Sequence
 
 from curation_utils.social._oauth import (
@@ -765,6 +767,56 @@ async def _messages_async(
         await client.disconnect()
 
 
+async def _download_media_with_watchdog(
+    client: Any,
+    msg: Any,
+    part_path: Path,
+    *,
+    stall_timeout: float = 120.0,
+    file_timeout: float | None = None,
+    poll_interval: float = 10.0,
+) -> Any:
+    """Download one document, aborting if no bytes arrive for `stall_timeout` seconds.
+
+    Telethon's `download_media` can block forever on a half-open TCP connection
+    (no data, no error). This watchdog cancels the transfer when progress stalls
+    or an optional absolute `file_timeout` expires.
+    """
+    loop = asyncio.get_running_loop()
+    state = {"last": loop.time(), "bytes": 0, "total": 0}
+
+    def _on_progress(received: int, total: int | None) -> None:
+        state["last"] = loop.time()
+        state["bytes"] = int(received or 0)
+        state["total"] = int(total or 0)
+
+    task = asyncio.ensure_future(
+        client.download_media(msg, file=str(part_path), progress_callback=_on_progress)
+    )
+    deadline = loop.time() + file_timeout if file_timeout else None
+    try:
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=poll_interval)
+            if task in done:
+                return task.result()
+            now = loop.time()
+            if now - state["last"] > stall_timeout:
+                raise TimeoutError(
+                    f"no progress for {stall_timeout:.0f}s "
+                    f"(stuck at {state['bytes'] / 1024 ** 2:.1f} MiB)"
+                )
+            if deadline is not None and now > deadline:
+                raise TimeoutError(
+                    f"exceeded total timeout of {file_timeout:.0f}s "
+                    f"({state['bytes'] / 1024 ** 2:.1f} MiB done)"
+                )
+    finally:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+
+
 async def _download_async(
     creds: Mapping[str, Any],
     *,
@@ -781,6 +833,9 @@ async def _download_async(
     write_manifest: bool = True,
     dry_run: bool = False,
     state_file: str | Path | None = None,
+    retries: int = 3,
+    stall_timeout: float = 120.0,
+    file_timeout: float | None = None,
 ) -> dict[str, Any]:
     client = _build_client(creds)
     await client.connect()
@@ -845,15 +900,36 @@ async def _download_async(
                 continue
 
             part_path = target_path.with_name(target_path.name + ".part")
-            if part_path.exists():
-                part_path.unlink()
-            saved = await client.download_media(msg, file=str(part_path))
+            saved = None
+            last_error: str | None = None
+            for attempt in range(1, max(1, retries) + 1):
+                if part_path.exists():
+                    part_path.unlink()
+                try:
+                    if not client.is_connected():
+                        await client.connect()
+                    saved = await _download_media_with_watchdog(
+                        client,
+                        msg,
+                        part_path,
+                        stall_timeout=stall_timeout,
+                        file_timeout=file_timeout,
+                    )
+                    break
+                except Exception as exc:  # noqa: BLE001 - retries cover network/flood/stall errors
+                    last_error = f"{type(exc).__name__}: {exc}"
+                    if attempt < retries:
+                        await asyncio.sleep(5 * attempt)
             if saved and Path(saved).exists():
                 Path(saved).replace(target_path)
                 rec["status"] = "downloaded"
                 downloaded += 1
             else:
+                if part_path.exists():
+                    part_path.unlink()
                 rec["status"] = "empty_or_failed"
+                if last_error:
+                    rec["error"] = last_error
             records.append(rec)
 
         manifest_path: str | None = None
@@ -976,6 +1052,9 @@ def download_documents(
     write_manifest: bool = True,
     dry_run: bool = False,
     state_file: str | Path | None = None,
+    retries: int = 3,
+    stall_timeout: float = 120.0,
+    file_timeout: float | None = None,
     api_id: int | str | None = None,
     api_hash: str | None = None,
     session_file: str | None = None,
@@ -1001,6 +1080,9 @@ def download_documents(
             write_manifest=write_manifest,
             dry_run=dry_run,
             state_file=state_file,
+            retries=retries,
+            stall_timeout=stall_timeout,
+            file_timeout=file_timeout,
         )
     )
 
@@ -1080,6 +1162,19 @@ def _build_parser() -> argparse.ArgumentParser:
     dl_p.add_argument("--state-file", default=None, help="JSON sync-state file to resume from and update on download")
     dl_p.add_argument("--no-manifest", action="store_true", help="Skip writing manifest.json")
     dl_p.add_argument("--dry-run", action="store_true", help="List matching files without downloading")
+    dl_p.add_argument("--retries", type=int, default=3, help="Retry attempts per file (default: 3)")
+    dl_p.add_argument(
+        "--stall-timeout",
+        type=float,
+        default=120.0,
+        help="Abort a transfer if no bytes arrive for this many seconds (default: 120)",
+    )
+    dl_p.add_argument(
+        "--file-timeout",
+        type=float,
+        default=None,
+        help="Optional absolute per-file download timeout in seconds",
+    )
 
     send_p = sub.add_parser("send", help="Send a message to a Telegram chat (or --dry-run preview)")
     send_p.add_argument("--chat", required=True, help="Target chat title, @username, or numeric ID")
@@ -1214,6 +1309,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 write_manifest=not args.no_manifest,
                 dry_run=args.dry_run,
                 state_file=args.state_file,
+                retries=args.retries,
+                stall_timeout=args.stall_timeout,
+                file_timeout=args.file_timeout,
             )
         )
         prefix = "DRY RUN — " if args.dry_run else ""

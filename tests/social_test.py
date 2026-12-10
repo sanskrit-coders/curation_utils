@@ -1,4 +1,5 @@
 import json
+import pathlib
 import stat
 import threading
 import time
@@ -206,6 +207,27 @@ def test_telegram_credentials_dialog_selection_and_pdf_helpers(tmp_path):
     assert path_diff.name == "Rigveda_1__99.pdf"
 
 
+def test_telegram_download_watchdog_aborts_stalled_transfer():
+    import asyncio
+
+    class _StallingClient:
+        async def download_media(self, msg, file, progress_callback=None):
+            await asyncio.sleep(3600)
+            return file
+
+    async def _run():
+        with pytest.raises(TimeoutError):
+            await telegram._download_media_with_watchdog(
+                _StallingClient(),
+                object(),
+                pathlib.Path("/tmp/never-written.part"),
+                stall_timeout=0.2,
+                poll_interval=0.05,
+            )
+
+    asyncio.run(_run())
+
+
 def test_telegram_download_and_send_dry_run(tmp_path, monkeypatch, capsys):
     import datetime as dt
 
@@ -238,6 +260,9 @@ def test_telegram_download_and_send_dry_run(tmp_path, monkeypatch, capsys):
             self.file = file_obj
 
     class _FakeClient:
+        def is_connected(self):
+            return True
+
         async def connect(self):
             return None
 
@@ -264,9 +289,11 @@ def test_telegram_download_and_send_dry_run(tmp_path, monkeypatch, capsys):
                 _FakeFile("cover.jpg", "image/jpeg", 5),
             )
 
-        async def download_media(self, msg, file):
+        async def download_media(self, msg, file, progress_callback=None):
             Path = __import__("pathlib").Path
             Path(file).write_bytes(b"PDF-CONTENTS")
+            if progress_callback:
+                progress_callback(12, 12)
             return file
 
     monkeypatch.setattr(telegram, "_build_client", lambda creds: _FakeClient())
@@ -372,6 +399,9 @@ def test_telegram_sync_state_incremental(tmp_path, monkeypatch):
     seen_min_ids = []
 
     class _FakeClient:
+        def is_connected(self):
+            return True
+
         async def connect(self):
             return None
 
@@ -395,9 +425,11 @@ def test_telegram_sync_state_incremental(tmp_path, monkeypatch):
                 if m.id > min_id:
                     yield m
 
-        async def download_media(self, msg, file):
+        async def download_media(self, msg, file, progress_callback=None):
             from pathlib import Path
             Path(file).write_bytes(b"NEW-PDF")
+            if progress_callback:
+                progress_callback(5, 5)
             return file
 
     monkeypatch.setattr(telegram, "_build_client", lambda creds: _FakeClient())
