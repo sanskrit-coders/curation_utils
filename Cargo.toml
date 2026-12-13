@@ -1,6 +1,6 @@
 [package]
 name = "curation_utils"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 authors = ["Sanskrit programmers <sanskrit-programmers@googlegroups.com>"]
 description = "Miscellaneous curation scripts: file helpers, bad-char cleanup, storage-name transliteration, directory trees."
@@ -16,7 +16,7 @@ include = ["/src/**/*", "/Cargo.toml", "/README.md", "/LICENSE.txt"]
 members = ["python"]
 
 [dependencies]
-sanscript = "0.1"
+sanscript = "0.2"
 vidyut-lipi = "0.2"
 regex = "1"
 toml = "0.8"
