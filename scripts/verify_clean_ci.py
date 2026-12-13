@@ -114,7 +114,7 @@ def main() -> int:
         venv_dir = work_dir / "venv"
 
         shutil.rmtree(REPO_ROOT / "build", ignore_errors=True)
-        _run([sys.executable, "-m", "pip", "wheel", "--no-deps", "--no-build-isolation", "-w", str(wheel_dir), "."], env=clean_env)
+        _run([sys.executable, "-m", "pip", "wheel", "--no-deps", "-w", str(wheel_dir), "."], env=clean_env)
         wheel_path = next(wheel_dir.glob("curation_utils-*.whl"))
 
         if not (venv_dir / "bin" / "python").exists():

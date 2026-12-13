@@ -1,0 +1,33 @@
+[package]
+name = "curation_utils"
+version = "0.1.0"
+edition = "2021"
+authors = ["Sanskrit programmers <sanskrit-programmers@googlegroups.com>"]
+description = "Miscellaneous curation scripts: file helpers, bad-char cleanup, storage-name transliteration, directory trees."
+homepage = "https://github.com/sanskrit-coders/curation_utils"
+repository = "https://github.com/sanskrit-coders/curation_utils"
+license = "MIT"
+readme = "README.md"
+keywords = ["sanskrit", "curation", "transliteration", "markdown"]
+categories = ["text-processing"]
+include = ["/src/**/*", "/Cargo.toml", "/README.md", "/LICENSE.txt"]
+
+[workspace]
+members = ["python"]
+
+[dependencies]
+sanscript = "0.1"
+vidyut-lipi = "0.2"
+regex = "1"
+toml = "0.8"
+unicode-normalization = "0.1"
+indexmap = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2", features = ["rustls"] }
+chardetng = "0.1"
+encoding_rs = "0.8"
+thiserror = "2"
+
+[profile.release]
+lto = true

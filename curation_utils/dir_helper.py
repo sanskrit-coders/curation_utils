@@ -1,13 +1,10 @@
-import json
+"""Thin Python shell over the Rust `dir_helper` core.
 
-# Remove all handlers associated with the root logger object.
-import logging
+`Node` keeps its historical dict-subclass behaviour (attribute access,
+auto-vivification on missing keys); all tree logic lives in Rust.
+"""
 
-for handler in logging.root.handlers[:]:
-  logging.root.removeHandler(handler)
-logging.basicConfig(
-  level=logging.DEBUG,
-  format="%(levelname)s:%(asctime)s:%(module)s:%(lineno)d %(message)s")
+from curation_utils import _core
 
 
 class Node(dict):
@@ -23,71 +20,38 @@ class Node(dict):
     return value  # faster to return than dict lookup
 
   def add_path(self, path):
-    t = self
-    for node in path:
-      t = t[node]
+    _core.node_add_path(self, list(path))
 
   def rename_key(self, key, new_key):
-    self[new_key] = self.pop(key, None)
+    _core.node_rename_key(self, key, new_key)
 
   def set_ordinals(self, ordinal_format="%02d_"):
-    keys = list(self.keys())
-    for key_index in range(0, len(keys)):
-      key = keys[key_index]
-      new_key = ordinal_format % (key_index + 1) + key
-      self.rename_key(key=key, new_key=new_key)
-
-    for key in self.keys():
-      self[key].set_ordinals()
+    _core.node_set_ordinals(self, ordinal_format)
 
   def make_dirs(self, base_dir, dry_run=False):
-    import os
-    for key in self.keys():
-      child_path = os.path.join(base_dir, key)
-      if not dry_run:
-        os.makedirs(child_path, exist_ok=True)
-      else:
-        logging.info(child_path)
-      self[key].make_dirs(base_dir=child_path, dry_run=dry_run)
+    _core.node_make_dirs(self, base_dir, dry_run=dry_run)
 
   def regularize_keys(self, regularizer=None):
-    if regularizer is None:
-      from indic_transliteration import sanscript
-      regularizer = lambda key: sanscript.transliterate(key, sanscript.DEVANAGARI, sanscript.OPTITRANS).replace(" ",
-                                                                                                                "_")
-    keys = list(self.keys())
-    for key in keys:
-      import regex
-      key = regex.sub(r"\s+", " ", key)
-      new_key = regularizer(key)
-      self.rename_key(key=key, new_key=new_key)
-      self[new_key].regularize_keys(regularizer=regularizer)
+    _core.node_regularize_keys(self, regularizer)
 
   def __str__(self):
-    return json.dumps(self, indent=2, ensure_ascii=False)
+    return _core.node_to_json(self)
+
+
+def _node_from_dict(d):
+  node = Node()
+  for k, v in d.items():
+    node[k] = _node_from_dict(v)
+  return node
 
 
 def tree_from_lines(lines, indent_string="  "):
-  lines = iter(lines)
-  path = ["root"]
-  root_node = Node()
-  from itertools import takewhile
-  for line in lines:
-    line = line.replace(indent_string, "\t")
-    indent = len(list(takewhile('\t'.__eq__, line))) + 1
-    path[indent:] = [line.strip()]
-    root_node.add_path(path=path)
-  return root_node
+  return _node_from_dict(_core.tree_from_lines(list(lines), indent_string))
 
 
 def tree_from_file(file_path, indent_string="  "):
-  with open(file_path) as dirfile:
-    root_node = tree_from_lines(lines=dirfile.readlines(), indent_string=indent_string)
-    return root_node
+  return _node_from_dict(_core.tree_from_file(file_path, indent_string))
 
 
 def remove_empty_directories(root):
-  import os
-  for dirpath, dirnames, filenames in os.walk(root):
-    if not filenames and not dirnames:
-      os.rmdir(dirpath)
+  _core.remove_empty_directories(root)

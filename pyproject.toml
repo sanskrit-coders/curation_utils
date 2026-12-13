@@ -1,0 +1,67 @@
+[build-system]
+requires = ["maturin>=1.5,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "curation_utils"
+version = "0.3.0"
+description = "Miscellaneous curation scripts (Rust core, Python shell)."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+authors = [{ name = "Sanskrit programmers", email = "sanskrit-programmers@googlegroups.com" }]
+keywords = ["audio", "internet-archive"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+]
+# Dependencies of the not-yet-ported Python modules (google/social/scraping/
+# archive_utility). Trimmed once those move to Rust (phase 2).
+dependencies = [
+  "httpx",
+  "gspread",
+  "oauth2client",
+  "pandas",
+  "wget",
+  "requests",
+  "bs4",
+  "beautifulsoup4",
+  "selenium",
+  "urllib3",
+  "regex",
+  "pypandoc",
+  "setuptools",
+  "chardet",
+  "indic_transliteration",
+  "tqdm",
+  "backoff",
+  "tenacity",
+  "markdown-it-py",
+]
+
+[project.optional-dependencies]
+test = ["pytest"]
+extras = [
+  "internetarchive",
+  "google-auth-oauthlib",
+  "google-api-python-client",
+  "google-auth-httplib2",
+  "google",
+  "requests-oauthlib",
+  "telethon",
+]
+all = [
+  "httpx", "gspread", "oauth2client", "pandas", "wget", "requests", "bs4",
+  "beautifulsoup4", "selenium", "urllib3", "regex", "pypandoc", "setuptools",
+  "chardet", "indic_transliteration", "tqdm", "backoff", "tenacity",
+  "markdown-it-py", "internetarchive", "google-auth-oauthlib",
+  "google-api-python-client", "google-auth-httplib2", "google",
+  "requests-oauthlib", "telethon",
+]
+
+[tool.maturin]
+manifest-path = "python/Cargo.toml"
+python-source = "."
+module-name = "curation_utils._core"
+features = []

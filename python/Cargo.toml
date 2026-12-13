@@ -1,0 +1,19 @@
+[package]
+name = "curation_utils-python"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "_core"
+crate-type = ["cdylib"]
+doc = false
+
+[dependencies]
+curation_utils = { path = ".." }
+toml = "0.8"
+pyo3 = { version = "0.23.3", features = ["extension-module", "abi3-py37"] }
+
+[package.metadata.maturin]
+name = "curation_utils._core"
+python-source = ".."
