@@ -12,7 +12,7 @@ regex
 pypandoc
 setuptools
 chardet
-indic_transliteration
+indic_transliteration>=2.5.0
 tqdm
 backoff
 tenacity
