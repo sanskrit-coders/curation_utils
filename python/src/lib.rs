@@ -10,6 +10,7 @@ use std::sync::Mutex;
 use pyo3::create_exception;
 use pyo3::exceptions::{PyIOError, PyRuntimeError};
 use pyo3::prelude::*;
+use pyo3::IntoPyObjectExt;
 use pyo3::types::{PyDict, PyList};
 
 use curation_utils::file_helper::FileHelperError;
@@ -88,13 +89,13 @@ fn copy_file_tree(
   source_dir: &str,
   dest_dir: &str,
   file_pattern: &str,
-  file_name_filter: Option<PyObject>,
+  file_name_filter: Option<Py<PyAny>>,
 ) -> PyResult<()> {
   match file_name_filter {
     None => conv(curation_utils::file_helper::copy_file_tree(source_dir, dest_dir, file_pattern, None)),
     Some(filter) => {
       let mut f = |path: &Path| -> bool {
-        Python::with_gil(|py| {
+        Python::attach(|py| {
           filter
             .call1(py, (path.to_string_lossy().into_owned(),))
             .map(|_| true)
@@ -190,7 +191,7 @@ fn find_files_with_same_basename(
   src_dir: &str,
   dest_dir: &str,
   pattern: &str,
-) -> PyResult<(PyObject, Vec<String>)> {
+) -> PyResult<(Py<PyAny>, Vec<String>)> {
   let (matching, unmatched) = conv(curation_utils::file_helper::find_files_with_same_basename(
     Path::new(src_dir),
     Path::new(dest_dir),
@@ -201,7 +202,7 @@ fn find_files_with_same_basename(
     let dest_strs: Vec<String> = dests.iter().map(|d| d.to_string_lossy().into_owned()).collect();
     list.append((src.to_string_lossy().into_owned(), dest_strs))?;
   }
-  Ok((list.to_object(py), unmatched))
+  Ok((list.into_py_any(py).expect("into_py_any"), unmatched))
 }
 
 #[pyfunction]
@@ -210,7 +211,7 @@ fn find_file_with_prefix(path_prefix: &str) -> Option<String> {
 }
 
 #[pyfunction]
-fn list_dirtree(py: Python<'_>, rootdir: &str) -> PyResult<PyObject> {
+fn list_dirtree(py: Python<'_>, rootdir: &str) -> PyResult<Py<PyAny>> {
   let entries = curation_utils::file_helper::list_dirtree(Path::new(rootdir));
   let list = PyList::empty(py);
   for e in &entries {
@@ -224,7 +225,7 @@ fn list_dirtree(py: Python<'_>, rootdir: &str) -> PyResult<PyObject> {
     d.set_item("key", &e.key)?;
     list.append(d)?;
   }
-  Ok(list.to_object(py))
+  Ok(list.into_py_any(py).expect("into_py_any"))
 }
 
 #[pyfunction]
@@ -319,7 +320,7 @@ fn node_make_dirs(dict: &Bound<'_, PyDict>, base_dir: &str, dry_run: bool) -> Py
 
 #[pyfunction]
 #[pyo3(signature = (dict, regularizer=None))]
-fn node_regularize_keys(py: Python<'_>, dict: &Bound<'_, PyDict>, regularizer: Option<PyObject>) -> PyResult<()> {
+fn node_regularize_keys(py: Python<'_>, dict: &Bound<'_, PyDict>, regularizer: Option<Py<PyAny>>) -> PyResult<()> {
   let mut node = dict_to_node(dict)?;
   match regularizer {
     None => {
@@ -327,7 +328,7 @@ fn node_regularize_keys(py: Python<'_>, dict: &Bound<'_, PyDict>, regularizer: O
     }
     Some(f) => {
       let regularizer_fn = |key: &str| -> String {
-        Python::with_gil(|py| {
+        Python::attach(|py| {
           f.call1(py, (key,))
             .and_then(|o| o.extract::<String>(py))
             .unwrap_or_else(|_| key.to_string())
@@ -347,20 +348,20 @@ fn node_to_json(dict: &Bound<'_, PyDict>) -> PyResult<String> {
 
 #[pyfunction]
 #[pyo3(signature = (lines, indent_string="  "))]
-fn tree_from_lines(py: Python<'_>, lines: Vec<String>, indent_string: &str) -> PyResult<PyObject> {
+fn tree_from_lines(py: Python<'_>, lines: Vec<String>, indent_string: &str) -> PyResult<Py<PyAny>> {
   let node = curation_utils::dir_helper::tree_from_lines(&lines, indent_string);
   let dict = PyDict::new(py);
   refill_dict(py, &dict, &node)?;
-  Ok(dict.to_object(py))
+  Ok(dict.into_py_any(py).expect("into_py_any"))
 }
 
 #[pyfunction]
 #[pyo3(signature = (file_path, indent_string="  "))]
-fn tree_from_file(py: Python<'_>, file_path: &str, indent_string: &str) -> PyResult<PyObject> {
+fn tree_from_file(py: Python<'_>, file_path: &str, indent_string: &str) -> PyResult<Py<PyAny>> {
   let node = conv(curation_utils::dir_helper::tree_from_file(Path::new(file_path), indent_string))?;
   let dict = PyDict::new(py);
   refill_dict(py, &dict, &node)?;
-  Ok(dict.to_object(py))
+  Ok(dict.into_py_any(py).expect("into_py_any"))
 }
 
 #[pyfunction]
@@ -371,7 +372,7 @@ fn remove_empty_directories(root: &str) {
 // ---------- list_helper ----------
 
 #[pyfunction]
-fn split_into_n_bits(py: Python<'_>, list_in: &Bound<'_, PyList>, n: usize) -> Vec<Vec<PyObject>> {
+fn split_into_n_bits(py: Python<'_>, list_in: &Bound<'_, PyList>, n: usize) -> Vec<Vec<Py<PyAny>>> {
   let indices: Vec<usize> = (0..list_in.len()).collect();
   curation_utils::list_helper::split_into_n_bits(&indices, n)
     .into_iter()
@@ -380,7 +381,7 @@ fn split_into_n_bits(py: Python<'_>, list_in: &Bound<'_, PyList>, n: usize) -> V
 }
 
 #[pyfunction]
-fn divide_chunks(py: Python<'_>, list_in: &Bound<'_, PyList>, n: usize) -> Vec<Vec<PyObject>> {
+fn divide_chunks(py: Python<'_>, list_in: &Bound<'_, PyList>, n: usize) -> Vec<Vec<Py<PyAny>>> {
   let _ = py;
   let indices: Vec<usize> = (0..list_in.len()).collect();
   curation_utils::list_helper::divide_chunks(&indices, n)
@@ -391,34 +392,34 @@ fn divide_chunks(py: Python<'_>, list_in: &Bound<'_, PyList>, n: usize) -> Vec<V
 
 // ---------- creds ----------
 
-fn toml_to_py(py: Python<'_>, value: &toml::Value) -> PyResult<PyObject> {
+fn toml_to_py(py: Python<'_>, value: &toml::Value) -> PyResult<Py<PyAny>> {
   use toml::Value as V;
   Ok(match value {
-    V::String(s) => s.to_object(py),
-    V::Integer(i) => i.to_object(py),
-    V::Float(f) => f.to_object(py),
-    V::Boolean(b) => b.to_object(py),
-    V::Datetime(dt) => dt.to_string().to_object(py),
+    V::String(s) => s.into_py_any(py).expect("into_py_any"),
+    V::Integer(i) => i.into_py_any(py).expect("into_py_any"),
+    V::Float(f) => f.into_py_any(py).expect("into_py_any"),
+    V::Boolean(b) => b.into_py_any(py).expect("into_py_any"),
+    V::Datetime(dt) => dt.to_string().into_py_any(py).expect("into_py_any"),
     V::Array(arr) => {
       let list = PyList::empty(py);
       for item in arr {
         list.append(toml_to_py(py, item)?)?;
       }
-      list.to_object(py)
+      list.into_py_any(py).expect("into_py_any")
     }
     V::Table(table) => {
       let dict = PyDict::new(py);
       for (k, v) in table {
         dict.set_item(k, toml_to_py(py, v)?)?;
       }
-      dict.to_object(py)
+      dict.into_py_any(py).expect("into_py_any")
     }
   })
 }
 
 #[pyfunction]
 #[pyo3(signature = (key, path="/home/vvasuki/gitland/vvasuki-git/sysconf/kunchikA/tokens.toml", default=None))]
-fn get_toml_value(py: Python<'_>, key: &str, path: &str, default: Option<PyObject>) -> PyResult<PyObject> {
+fn get_toml_value(py: Python<'_>, key: &str, path: &str, default: Option<Py<PyAny>>) -> PyResult<Py<PyAny>> {
   match conv(curation_utils::creds::get_toml_value(key, Path::new(path), None))? {
     Some(v) => toml_to_py(py, &v),
     None => Ok(default.map(|d| d).unwrap_or_else(|| py.None())),
@@ -442,7 +443,7 @@ impl MultiFileReader {
     Ok(Self { inner: Mutex::new(inner) })
   }
 
-  fn read(&self, py: Python<'_>, n: isize) -> PyResult<PyObject> {
+  fn read(&self, py: Python<'_>, n: isize) -> PyResult<Py<PyAny>> {
     let mut guard = self.inner.lock().unwrap();
     if n < 0 {
       let mut buf = Vec::new();
@@ -502,9 +503,9 @@ impl MultiFileReader {
   }
 }
 
-fn pyobject_bytes(py: Python<'_>, bytes: &[u8]) -> PyObject {
+fn pyobject_bytes(py: Python<'_>, bytes: &[u8]) -> Py<PyAny> {
   use pyo3::types::PyBytes;
-  PyBytes::new(py, bytes).to_object(py)
+  PyBytes::new(py, bytes).into_py_any(py).expect("into_py_any")
 }
 
 #[pymodule]
