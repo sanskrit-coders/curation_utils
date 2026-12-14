@@ -9,18 +9,15 @@ Miscellaneous audio processing tools.
 
 ## Rust core
 
-The offline core of this package (`file_helper`, `dir_helper`, `list_helper`,
-`creds`, and transliteration-based storage names) is implemented in Rust —
-see the `curation_utils` crate on [crates.io](https://crates.io/crates/curation_utils)
-(release 0.1.0+; transliteration via the companion
-[sanscript.rust](https://github.com/indic-transliteration/sanscript.rust) crate).
+All core, offline, and network-facing modules of this package (`file_helper`, `dir_helper`,
+`list_helper`, `creds`, transliteration-based storage names, `archive_utility` via `internetarchive-rs`,
+`google/*` via `google-drive3`/`google-gmail1`/`google-sheets4`/`yup-oauth2`, `social/*` including
+Telegram MTProto via `grammers-client`, and `scraping` via `reqwest`/`scraper`/`thirtyfour`) are
+implemented in Rust — see the `curation_utils` crate on [crates.io](https://crates.io/crates/curation_utils)
+(transliteration via the companion [sanscript.rust](https://github.com/indic-transliteration/sanscript.rust) crate).
 The Python package is a thin shell over the compiled extension
 (`curation_utils._core`, built with [maturin](https://github.com/PyO3/maturin));
 all logic lives in `src/` (library) and `python/src/` (PyO3 bindings).
-
-The network-facing modules (`google/*`, `social/*`, `scraping`,
-`archive_utility`) still contain their original Python implementations and
-are scheduled to move to Rust in a follow-up phase.
 
 ### Building (Rust + Python)
 

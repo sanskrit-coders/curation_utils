@@ -1,9 +1,9 @@
 [package]
 name = "curation_utils"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2021"
 authors = ["Sanskrit programmers <sanskrit-programmers@googlegroups.com>"]
-description = "Miscellaneous curation scripts: file helpers, bad-char cleanup, storage-name transliteration, directory trees."
+description = "Miscellaneous curation scripts: file helpers, Google APIs, social OAuth/MTProto, archive.org, scraping."
 homepage = "https://github.com/sanskrit-coders/curation_utils"
 repository = "https://github.com/sanskrit-coders/curation_utils"
 license = "MIT"
@@ -16,18 +16,50 @@ include = ["/src/**/*", "/Cargo.toml", "/README.md", "/LICENSE.txt"]
 members = ["python"]
 
 [dependencies]
-sanscript = "0.3"
-vidyut-lipi = "0.2"
-regex = "1"
-toml = "0.8"
-unicode-normalization = "0.1"
+base64 = "0.22"
+bytes = "1"
+chardetng = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+encoding_rs = "0.8"
+glob = "0.3"
+google-drive3 = "7.0"
+google-gmail1 = "7.0"
+google-sheets4 = "7.0"
+grammers-client = "0.12.0"
+grammers-mtsender = "0.12.0"
+grammers-session = { version = "0.12.0", features = ["sqlite-storage"] }
+grammers-tl-types = "0.12.0"
+hmac = "0.12"
+html-escape = "0.2"
+http-body-util = "0.1"
+hyper = "1"
+hyper-rustls = { version = "0.27", default-features = false, features = ["http2", "ring", "rustls-native-certs", "native-tokio"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
 indexmap = "2"
+internetarchive-rs = "0.5.1"
+mime = "0.3"
+percent-encoding = "2"
+pulldown-cmark = "0.13"
+qrcode = "0.14"
+rand = "0.9"
+regex = "1"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "form", "json", "query", "rustls", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+sanscript = "0.3.2"
+scraper = "0.29"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-ureq = { version = "3", features = ["rustls"] }
-chardetng = "0.1"
-encoding_rs = "0.8"
+sha1 = "0.10"
+sha2 = "0.10"
 thiserror = "2"
+thirtyfour = "0.38.3"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+unicode-normalization = "0.1"
+ureq = { version = "3", features = ["rustls"] }
+url = "2"
+vidyut-lipi = "0.2"
+yup-oauth2 = { version = "12.1.2", features = ["service-account", "hyper-rustls", "ring"] }
 
 [profile.release]
 lto = true

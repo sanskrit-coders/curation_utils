@@ -302,3 +302,44 @@ def test_cli_send_manifest_dry_run_needs_no_auth(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "[DRY_RUN 1/1] D01" in out
     assert "kalpa-prayoga@googlegroups.com" in out
+
+
+def test_cli_send_to_self_mark_unread_and_fallback(tmp_path, monkeypatch, capsys):
+    body_file = tmp_path / "msg.md"
+    body_file.write_text("Held YT comment alert.", encoding="utf-8")
+
+    class FakeService:
+        def __init__(self):
+            self.sent_bodies = []
+
+        def users(self):
+            return self
+
+        def getProfile(self, userId="me"):
+            return type("_C", (), {"execute": lambda _s: {"emailAddress": "self@example.com"}})()
+
+        def messages(self):
+            return self
+
+        def send(self, userId="me", body=None):
+            self.sent_bodies.append(dict(body or {}))
+            if "labelIds" in (body or {}):
+                return type("_C", (), {"execute": lambda _s: (_ for _ in ()).throw(RuntimeError("labelIds rejected"))})()
+            return type("_C", (), {"execute": lambda _s: {"id": "m-1", "threadId": "t-1"}})()
+
+        def get(self, userId="me", id="", format="minimal"):
+            return type("_C", (), {"execute": lambda _s: {"id": id, "labelIds": ["UNREAD", "INBOX"]}})()
+
+    fake = FakeService()
+    monkeypatch.setattr(gmail, "build_service", lambda **kwargs: fake)
+
+    rc_dry = gmail.main(["send", "--to", "self", "--subject", "YT", "--body-file", str(body_file), "--mark-unread", "--dry-run"])
+    assert rc_dry == 0
+    assert "To: self@example.com" in capsys.readouterr().out
+
+    rc_live = gmail.main(["send", "--to", "self", "--subject", "YT", "--body-file", str(body_file), "--mark-unread"])
+    assert rc_live == 0
+    assert len(fake.sent_bodies) == 2
+    assert fake.sent_bodies[0].get("labelIds") == ["UNREAD"]
+    assert "labelIds" not in fake.sent_bodies[1]
+    assert "UNREAD=True" in capsys.readouterr().out

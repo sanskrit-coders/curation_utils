@@ -446,7 +446,7 @@ pub fn get_storage_path(
       mixed_languages_in_titles,
     )?);
   }
-  Ok(parts.join("/") + &extension)
+  Ok(parts.join("/") + extension.as_str())
 }
 
 /// Rename all paths under `dir_path` to their storage names (reversed
@@ -480,7 +480,7 @@ pub fn rename_files_with_storage_name(
       for t in &texts {
         parts.push(get_storage_name(t, None, Some(max_length), "no", true)?);
       }
-      parts.join("/") + &extension
+      parts.join("/") + extension.as_str()
     } else {
       dest_path
     };

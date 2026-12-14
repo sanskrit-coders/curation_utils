@@ -1,12 +1,12 @@
 //! Transliteration support needed by `file_helper`.
 //!
-//! Scheme detection, OPTITRANS emission and transliteration itself live
-//! in the `sanscript` crate (the Rust port of indic_transliteration);
-//! this module is the curation-specific glue: `get_storage_name`'s
-//! scheme-dependent pipeline (mark-off of non-Indic words, `<...>`
-//! suspension, dravidian-variant handling) plus a vidyut-lipi fallback
-//! for schemes the sanscript crate does not cover (Tamil/ITRANS/SLP1
-//! and other Indic scripts).
+//! Scheme detection, OPTITRANS emission, Tamil reshaping, and
+//! transliteration itself live in the `sanscript` crate (the Rust port
+//! of indic_transliteration); this module is the curation-specific glue:
+//! `get_storage_name`'s scheme-dependent pipeline (mark-off of non-Indic
+//! words, `<...>` suspension, dravidian-variant handling) plus a
+//! vidyut-lipi fallback for schemes the sanscript crate does not cover
+//! (ITRANS/SLP1 and other Indic scripts).
 
 /// Error type for transliteration failures.
 #[derive(Debug, thiserror::Error)]
@@ -125,6 +125,10 @@ fn to_devanagari(
   source_scheme: &str,
   dravidian_source: bool,
 ) -> Result<String, TransliterationError> {
+  if source_scheme.eq_ignore_ascii_case("tamil") {
+    return sanscript::tamil::transliterate_tamil(text, "devanagari")
+      .map_err(TransliterationError::UnsupportedScheme);
+  }
   if let Some(from) = sanscript_scheme(source_scheme, dravidian_source) {
     return Ok(sanscript::transliterate(text, from, sanscript::Scheme::Devanagari));
   }
@@ -208,9 +212,8 @@ pub fn transliterate_to_optitrans(
   Ok(result)
 }
 
-/// Tamil -> Devanagari. The Python implementation uses
-/// `aksharamukha_helper.transliterate_tamil`; here we use vidyut-lipi's
-/// Tamil scheme (approximate — aksharamukha has Tamil-specific reshaping).
+/// Tamil -> Devanagari via `sanscript::tamil::transliterate_tamil`.
 pub fn transliterate_tamil_to_devanagari(text: &str) -> Result<String, TransliterationError> {
-  to_devanagari(text, "tamil", false)
+  sanscript::tamil::transliterate_tamil(text, "devanagari")
+    .map_err(TransliterationError::UnsupportedScheme)
 }

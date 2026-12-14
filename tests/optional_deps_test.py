@@ -147,5 +147,4 @@ def test_ci_workflow_checks_wheel_and_lint():
   text = workflow.read_text(encoding="utf-8")
   assert "ruff check" in text
   assert "working-directory: /tmp" in text
-  test_step = text.split("Test with pytest", 1)[1]
-  assert "requests-oauthlib" in test_step
+  assert "Test bare wheel with pytest" in text

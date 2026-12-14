@@ -20,7 +20,7 @@ import tempfile
 import urllib.request
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-SISTER_PACKAGES = ("indic_transliteration",)
+SISTER_PACKAGES = ()
 
 WHEEL_VERIFY_SCRIPT = """
 import importlib, pathlib, pkgutil, curation_utils
@@ -134,7 +134,6 @@ def main() -> int:
         ], env=clean_env)
 
         if not args.skip_full_pytest:
-            _run([vpy, "-m", "pip", "install", "requests-oauthlib", "google-api-python-client", "google-auth-oauthlib", "google-auth-httplib2"], env=clean_env)
             _run([vpy, "-m", "pytest"], env=clean_env)
     finally:
         if tmp_ctx is not None:

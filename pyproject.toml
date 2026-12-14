@@ -4,60 +4,31 @@ build-backend = "maturin"
 
 [project]
 name = "curation_utils"
-version = "0.3.3"
-description = "Miscellaneous curation scripts (Rust core, Python shell)."
+version = "0.4.0"
+description = "Miscellaneous curation utilities (Rust core, thin Python shell)."
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }
 authors = [{ name = "Sanskrit programmers", email = "sanskrit-programmers@googlegroups.com" }]
-keywords = ["audio", "internet-archive"]
+keywords = ["audio", "internet-archive", "google", "social", "scraping"]
 classifiers = [
   "Programming Language :: Python :: 3",
   "License :: OSI Approved :: MIT License",
   "Operating System :: OS Independent",
 ]
-# Dependencies of the not-yet-ported Python modules (google/social/scraping/
-# archive_utility). Trimmed once those move to Rust (phase 2).
+# Only lightweight compatibility-shim dependencies remain in Python;
+# all HTTP, OAuth, Google APIs, Telegram MTProto, IA, and WebDriver run in Rust.
 dependencies = [
-  "httpx",
-  "gspread",
-  "oauth2client",
-  "pandas",
-  "wget",
-  "requests",
-  "bs4",
   "beautifulsoup4",
-  "selenium",
-  "urllib3",
-  "regex",
-  "pypandoc",
-  "setuptools",
-  "chardet",
-  "indic_transliteration>=2.5.0",
-  "tqdm",
-  "backoff",
-  "tenacity",
-  "markdown-it-py",
+  "pandas",
 ]
 
 [project.optional-dependencies]
 test = ["pytest"]
-extras = [
-  "internetarchive",
-  "google-auth-oauthlib",
-  "google-api-python-client",
-  "google-auth-httplib2",
-  "google",
-  "requests-oauthlib",
-  "telethon",
-]
+extras = []
 all = [
-  "httpx", "gspread", "oauth2client", "pandas", "wget", "requests", "bs4",
-  "beautifulsoup4", "selenium", "urllib3", "regex", "pypandoc", "setuptools",
-  "chardet", "indic_transliteration", "tqdm", "backoff", "tenacity",
-  "markdown-it-py", "internetarchive", "google-auth-oauthlib",
-  "google-api-python-client", "google-auth-httplib2", "google",
-  "requests-oauthlib", "telethon",
+  "beautifulsoup4",
+  "pandas",
 ]
 
 [tool.maturin]

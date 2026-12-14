@@ -70,8 +70,6 @@ jobs:
         pytest tests/filehelper_test.py tests/github_helper_test.py tests/gmail_test.py tests/scraping_test.py tests/optional_deps_test.py
     - name: Test with pytest
       run: |
-        # Extras-only deps used directly by tests/social_test.py or optional integrations:
-        pip install requests-oauthlib google-api-python-client google-auth-oauthlib google-auth-httplib2
         pytest
     - name: Upload package
       uses: pypa/gh-action-pypi-publish@release/v1

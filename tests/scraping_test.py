@@ -1,43 +1,25 @@
-import threading
-import time
-from unittest import mock
+from curation_utils import _core, scraping
 
 
-def test_plain_chrome_pins_chromium_binary():
-  from curation_utils import scraping
-  with mock.patch("selenium.webdriver.Chrome") as chrome_cls:
-    scraping.get_selenium_chrome(headless=True, undetected=False)
-  (args, kwargs) = chrome_cls.call_args
-  options = kwargs.get("options", args[0] if args else None)
-  assert options.binary_location == "/usr/bin/chromium"
-  assert "--headless=new" in options.arguments
+def test_url_helpers_and_chrome_discovery():
+  assert scraping.get_base_url("https://example.com/a/b?x=1") == "https://example.com"
+  assert scraping.get_base_url("https://example.com/a/b", with_trailing_slash=True) == "https://example.com/"
+  assert scraping.clean_url("https://example.com/a#frag") == "https://example.com/a"
+  # find_chrome_binary returns a string path or None cleanly without selenium.
+  bin_path = scraping.find_chrome_binary()
+  assert bin_path is None or isinstance(bin_path, str)
 
 
-def test_plain_chrome_headed_has_no_headless_flag():
-  from curation_utils import scraping
-  with mock.patch("selenium.webdriver.Chrome") as chrome_cls:
-    scraping.get_selenium_chrome(headless=False, undetected=False)
-  (args, kwargs) = chrome_cls.call_args
-  options = kwargs.get("options", args[0] if args else None)
-  assert options.binary_location == "/usr/bin/chromium"
-  assert "--headless=new" not in options.arguments
+def test_get_soup_reads_local_file_via_rust(tmp_path):
+  html_file = tmp_path / "sample.html"
+  html_file.write_text("<html><body><p class='hi'>नमस्ते</p></body></html>", encoding="utf-8")
+  soup, resp = scraping.get_soup(f"file://{html_file}")
+  assert resp is None
+  assert soup is not None
+  assert soup.select_one("p.hi").text == "नमस्ते"
 
 
-def test_chrome_launch_is_serialized_across_threads():
-  from curation_utils import scraping
-
-  def slow_chrome(*args, **kwargs):
-    time.sleep(0.6)
-    return mock.Mock()
-
-  with mock.patch("selenium.webdriver.Chrome", side_effect=slow_chrome):
-    start = time.monotonic()
-    threads = [threading.Thread(target=lambda: scraping.get_selenium_chrome(headless=True, undetected=False))
-               for _ in range(2)]
-    for thread in threads:
-      thread.start()
-    for thread in threads:
-      thread.join()
-    elapsed = time.monotonic() - start
-  # Serialized: 0.6 + 0.6. Parallel (broken lock) would finish in ~0.6.
-  assert elapsed >= 1.1
+def test_rust_scraper_selectors_and_browser_session_type():
+  assert _core.scrape_select_texts("<div><span>one</span><span>two</span></div>", "span") == ["one", "two"]
+  assert _core.scrape_select_attrs("<a href='/x'>x</a>", "a", "href") == ["/x"]
+  assert hasattr(_core, "BrowserSessionCore")

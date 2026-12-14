@@ -15,6 +15,12 @@ use pyo3::types::{PyDict, PyList};
 
 use curation_utils::file_helper::FileHelperError;
 
+mod archive;
+mod google;
+mod json_conv;
+mod scraping;
+mod social;
+
 create_exception!(_core, CurationUtilsError, PyRuntimeError, "curation_utils core error");
 create_exception!(_core, FatalCleanError, CurationUtilsError, "unrecoverable bad-char cleanup failure");
 
@@ -28,7 +34,7 @@ fn to_pyerr(err: FileHelperError) -> PyErr {
 
 type PyResult<T> = Result<T, PyErr>;
 
-fn conv<T>(r: Result<T, FileHelperError>) -> PyResult<T> {
+pub(crate) fn conv<T>(r: Result<T, FileHelperError>) -> PyResult<T> {
   r.map_err(to_pyerr)
 }
 
@@ -372,7 +378,7 @@ fn remove_empty_directories(root: &str) {
 // ---------- list_helper ----------
 
 #[pyfunction]
-fn split_into_n_bits(py: Python<'_>, list_in: &Bound<'_, PyList>, n: usize) -> Vec<Vec<Py<PyAny>>> {
+fn split_into_n_bits(_py: Python<'_>, list_in: &Bound<'_, PyList>, n: usize) -> Vec<Vec<Py<PyAny>>> {
   let indices: Vec<usize> = (0..list_in.len()).collect();
   curation_utils::list_helper::split_into_n_bits(&indices, n)
     .into_iter()
@@ -547,6 +553,104 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
   m.add_function(wrap_pyfunction!(divide_chunks, m)?)?;
   m.add_function(wrap_pyfunction!(get_toml_value, m)?)?;
   m.add_class::<MultiFileReader>()?;
+
+  // archive_utility
+  m.add_function(wrap_pyfunction!(archive::ia_get_remote_name, m)?)?;
+  m.add_function(wrap_pyfunction!(archive::ia_collect_dir_files, m)?)?;
+  m.add_function(wrap_pyfunction!(archive::ia_filter_matching_files, m)?)?;
+  m.add_function(wrap_pyfunction!(archive::ia_select_unaccounted, m)?)?;
+  m.add_function(wrap_pyfunction!(archive::ia_fetch_item_snapshot, m)?)?;
+  m.add_function(wrap_pyfunction!(archive::ia_modify_metadata, m)?)?;
+  m.add_function(wrap_pyfunction!(archive::ia_delete_files, m)?)?;
+  m.add_function(wrap_pyfunction!(archive::ia_upload_files, m)?)?;
+  m.add_function(wrap_pyfunction!(archive::ia_download_files, m)?)?;
+
+  // google
+  m.add_function(wrap_pyfunction!(google::google_get_api_request_dict, m)?)?;
+  m.add_function(wrap_pyfunction!(google::google_perform_oauth, m)?)?;
+  m.add_class::<google::DriveClientCore>()?;
+  m.add_function(wrap_pyfunction!(google::sheets_get_all_values, m)?)?;
+  m.add_function(wrap_pyfunction!(google::sheets_sanitize_filename, m)?)?;
+  m.add_function(wrap_pyfunction!(google::sheets_download_urls, m)?)?;
+  m.add_function(wrap_pyfunction!(google::gmail_default_google_key, m)?)?;
+  m.add_function(wrap_pyfunction!(google::gmail_default_token_file, m)?)?;
+  m.add_function(wrap_pyfunction!(google::gmail_extract_header, m)?)?;
+  m.add_function(wrap_pyfunction!(google::gmail_normalize_reply_subject, m)?)?;
+  m.add_function(wrap_pyfunction!(google::gmail_merge_references, m)?)?;
+  m.add_function(wrap_pyfunction!(google::gmail_format_agent_attribution, m)?)?;
+  m.add_function(wrap_pyfunction!(google::gmail_prepend_agent_attribution, m)?)?;
+  m.add_function(wrap_pyfunction!(google::gmail_prepend_review_header, m)?)?;
+  m.add_function(wrap_pyfunction!(google::gmail_markdown_to_html, m)?)?;
+  m.add_function(wrap_pyfunction!(google::gmail_is_rate_limit_error, m)?)?;
+  m.add_function(wrap_pyfunction!(google::gmail_extract_group_addresses, m)?)?;
+  m.add_function(wrap_pyfunction!(google::gmail_pick_reply_parent, m)?)?;
+  m.add_function(wrap_pyfunction!(google::gmail_build_message_payload, m)?)?;
+  m.add_function(wrap_pyfunction!(google::gmail_resolve_manifest_recipients, m)?)?;
+  m.add_class::<google::GmailServiceCore>()?;
+
+  // social
+  m.add_function(wrap_pyfunction!(social::social_default_tokens_toml, m)?)?;
+  m.add_function(wrap_pyfunction!(social::social_default_token_file, m)?)?;
+  m.add_function(wrap_pyfunction!(social::social_load_toml_section, m)?)?;
+  m.add_function(wrap_pyfunction!(social::social_load_json_cache, m)?)?;
+  m.add_function(wrap_pyfunction!(social::social_save_json_cache, m)?)?;
+  m.add_function(wrap_pyfunction!(social::social_generate_pkce_pair, m)?)?;
+  m.add_function(wrap_pyfunction!(social::social_build_authorize_url, m)?)?;
+  m.add_function(wrap_pyfunction!(social::social_extract_code_from_input, m)?)?;
+  m.add_function(wrap_pyfunction!(social::social_run_localhost_oauth_callback, m)?)?;
+  m.add_function(wrap_pyfunction!(social::social_read_text_with_attribution, m)?)?;
+  m.add_function(wrap_pyfunction!(social::linkedin_default_token_file, m)?)?;
+  m.add_function(wrap_pyfunction!(social::linkedin_resolve_app_credentials, m)?)?;
+  m.add_function(wrap_pyfunction!(social::linkedin_fetch_userinfo, m)?)?;
+  m.add_function(wrap_pyfunction!(social::linkedin_exchange_code, m)?)?;
+  m.add_function(wrap_pyfunction!(social::linkedin_authorize_interactively, m)?)?;
+  m.add_function(wrap_pyfunction!(social::linkedin_load_access_token, m)?)?;
+  m.add_function(wrap_pyfunction!(social::linkedin_build_post_request, m)?)?;
+  m.add_function(wrap_pyfunction!(social::linkedin_publish_post, m)?)?;
+  m.add_function(wrap_pyfunction!(social::x_default_token_file, m)?)?;
+  m.add_function(wrap_pyfunction!(social::x_authorize_pkce, m)?)?;
+  m.add_function(wrap_pyfunction!(social::x_refresh_pkce_token, m)?)?;
+  m.add_function(wrap_pyfunction!(social::x_resolve_session_summary, m)?)?;
+  m.add_function(wrap_pyfunction!(social::x_build_post_payload, m)?)?;
+  m.add_function(wrap_pyfunction!(social::x_whoami, m)?)?;
+  m.add_function(wrap_pyfunction!(social::x_publish_post, m)?)?;
+  m.add_function(wrap_pyfunction!(social::ig_default_token_file, m)?)?;
+  m.add_function(wrap_pyfunction!(social::ig_fetch_me, m)?)?;
+  m.add_function(wrap_pyfunction!(social::ig_authorize_with_code, m)?)?;
+  m.add_function(wrap_pyfunction!(social::ig_authorize_interactively, m)?)?;
+  m.add_function(wrap_pyfunction!(social::ig_load_access_token, m)?)?;
+  m.add_function(wrap_pyfunction!(social::ig_validate_media_params, m)?)?;
+  m.add_function(wrap_pyfunction!(social::ig_publish_photo, m)?)?;
+  m.add_function(wrap_pyfunction!(social::tg_default_session_file, m)?)?;
+  m.add_function(wrap_pyfunction!(social::tg_resolve_credentials, m)?)?;
+  m.add_function(wrap_pyfunction!(social::tg_load_sync_state, m)?)?;
+  m.add_function(wrap_pyfunction!(social::tg_save_sync_state, m)?)?;
+  m.add_function(wrap_pyfunction!(social::tg_update_sync_state_from_records, m)?)?;
+  m.add_function(wrap_pyfunction!(social::tg_sanitize_filename, m)?)?;
+  m.add_function(wrap_pyfunction!(social::tg_is_pdf_document, m)?)?;
+  m.add_function(wrap_pyfunction!(social::tg_matches_extension_filter, m)?)?;
+  m.add_function(wrap_pyfunction!(social::tg_plan_download_path, m)?)?;
+  m.add_function(wrap_pyfunction!(social::tg_select_dialog_match, m)?)?;
+  m.add_function(wrap_pyfunction!(social::tg_format_size, m)?)?;
+  m.add_function(wrap_pyfunction!(social::tg_auth, m)?)?;
+  m.add_function(wrap_pyfunction!(social::tg_whoami, m)?)?;
+  m.add_function(wrap_pyfunction!(social::tg_list_dialogs, m)?)?;
+  m.add_function(wrap_pyfunction!(social::tg_fetch_messages, m)?)?;
+  m.add_function(wrap_pyfunction!(social::tg_download_documents, m)?)?;
+  m.add_function(wrap_pyfunction!(social::tg_send_message, m)?)?;
+
+  // scraping
+  m.add_function(wrap_pyfunction!(scraping::scrape_sleep_approx, m)?)?;
+  m.add_function(wrap_pyfunction!(scraping::scrape_find_chrome_binary, m)?)?;
+  m.add_function(wrap_pyfunction!(scraping::scrape_get_base_url, m)?)?;
+  m.add_function(wrap_pyfunction!(scraping::scrape_clean_url, m)?)?;
+  m.add_function(wrap_pyfunction!(scraping::scrape_get_url, m)?)?;
+  m.add_function(wrap_pyfunction!(scraping::scrape_get_html, m)?)?;
+  m.add_function(wrap_pyfunction!(scraping::scrape_get_post_html, m)?)?;
+  m.add_function(wrap_pyfunction!(scraping::scrape_select_texts, m)?)?;
+  m.add_function(wrap_pyfunction!(scraping::scrape_select_attrs, m)?)?;
+  m.add_class::<scraping::BrowserSessionCore>()?;
+
   m.add("CurationUtilsError", m.py().get_type::<CurationUtilsError>())?;
   m.add("FatalCleanError", m.py().get_type::<FatalCleanError>())?;
   Ok(())

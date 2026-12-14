@@ -1,4 +1,3 @@
-from indic_transliteration import sanscript
 from curation_utils import file_helper
 
 
@@ -25,17 +24,21 @@ def test_clean_file_path_dashes_diacritics_and_boundaries():
 
 
 def test_get_storage_name_mixed_german_and_devanagari():
-    assert file_helper.get_storage_name("१३–१४", source_script=sanscript.DEVANAGARI) == "13-14"
+    assert file_helper.get_storage_name("१३–१४", source_script="devanagari") == "13-14"
     assert file_helper.get_storage_name(
         "VERZEICHNISS DER VERS- UND CAPITELANFÄNGE DES KÂṬHAKAM",
-        source_script=sanscript.DEVANAGARI,
+        source_script="devanagari",
         max_length=80,
     ) == "VERZEICHNISS_DER_VERS-_UND_CAPITELANFANGE_DES_KATHAKAM"
     assert file_helper.get_storage_name(
         "Die wichtigste Literatur zum Kāṭhaka",
-        source_script=sanscript.DEVANAGARI,
+        source_script="devanagari",
         max_length=80,
     ) == "Die_wichtigste_Literatur_zum_Kathaka"
+
+
+def test_get_storage_name_tamil():
+    assert file_helper.get_storage_name("முதல்", source_script="tamil") == "mudal"
 
 
 def test_list_dirtree(tmp_path):
