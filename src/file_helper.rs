@@ -317,6 +317,7 @@ pub fn download_file(url: &str, filepath: Option<&str>) -> Result<String> {
     .map_err(|e| err_msg(format!("download failed for {url}: {e}")))?;
   let mut bytes = Vec::new();
   response
+    .into_body()
     .into_reader()
     .read_to_end(&mut bytes)
     .map_err(|e| err_msg(format!("download failed for {url}: {e}")))?;
