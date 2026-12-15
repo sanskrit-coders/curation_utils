@@ -8,6 +8,7 @@ pub mod archive_utility;
 pub mod creds;
 pub mod dir_helper;
 pub mod file_helper;
+pub mod github_helper;
 pub mod google;
 pub mod list_helper;
 pub mod multi_file_reader;

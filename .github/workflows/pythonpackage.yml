@@ -64,10 +64,13 @@ jobs:
           count += 1
         print(f'Verified bare wheel install ({count} modules) at {pkg_dir}')
         "
+    - name: Run Rust unit and integration tests
+      run: |
+        cargo test --release
     - name: Test bare wheel with pytest
       run: |
         pip install pytest
-        pytest tests/filehelper_test.py tests/github_helper_test.py tests/gmail_test.py tests/scraping_test.py tests/optional_deps_test.py
+        pytest tests/filehelper_test.py tests/gmail_test.py tests/scraping_test.py tests/optional_deps_test.py
     - name: Test with pytest
       run: |
         pytest

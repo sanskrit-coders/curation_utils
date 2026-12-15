@@ -10,11 +10,12 @@ Miscellaneous audio processing tools.
 ## Rust core
 
 All core, offline, and network-facing modules of this package (`file_helper`, `dir_helper`,
-`list_helper`, `creds`, transliteration-based storage names, `archive_utility` via `internetarchive-rs`,
+`list_helper`, `creds`, `github_helper`, transliteration-based storage names, `archive_utility` via `internetarchive-rs`,
 `google/*` via `google-drive3`/`google-gmail1`/`google-sheets4`/`yup-oauth2`, `social/*` including
 Telegram MTProto via `grammers-client`, and `scraping` via `reqwest`/`scraper`/`thirtyfour`) are
 implemented in Rust — see the `curation_utils` crate on [crates.io](https://crates.io/crates/curation_utils)
 (transliteration via the companion [sanscript.rust](https://github.com/indic-transliteration/sanscript.rust) crate).
+Standalone CLI binaries (`github_helper`, `verify_clean_ci`) live under `src/bin/`.
 The Python package is a thin shell over the compiled extension
 (`curation_utils._core`, built with [maturin](https://github.com/PyO3/maturin));
 all logic lives in `src/` (library) and `python/src/` (PyO3 bindings).
@@ -22,8 +23,9 @@ all logic lives in `src/` (library) and `python/src/` (PyO3 bindings).
 ### Building (Rust + Python)
 
 ```bash
-# Rust only
+# Rust library + CLI binaries (installs github_helper, verify_clean_ci to ~/.cargo/bin)
 cargo build --release
+cargo install --path . --bins
 cargo publish   # crates.io; version in Cargo.toml
 
 # Python extension into the local package tree (dev)
