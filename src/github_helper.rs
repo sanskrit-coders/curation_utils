@@ -2432,6 +2432,8 @@ mod tests {
       &["clone", bare.to_str().unwrap(), work.to_str().unwrap()],
     );
     git_exec(&work, &["config", "core.excludesfile", "/dev/null"]);
+    git_exec(&work, &["config", "user.name", "Test User"]);
+    git_exec(&work, &["config", "user.email", "test@example.com"]);
     git_exec(&work, &["checkout", "-B", branch]);
     fs::write(work.join("README.md"), format!("# {name}\n")).unwrap();
     git_exec(&work, &["add", "README.md"]);
@@ -2474,8 +2476,24 @@ mod tests {
       &["config", "core.excludesfile", "/dev/null"],
     );
     git_exec(
+      &site_work.join("static"),
+      &["config", "user.name", "Test User"],
+    );
+    git_exec(
+      &site_work.join("static"),
+      &["config", "user.email", "test@example.com"],
+    );
+    git_exec(
       &site_work.join("content"),
       &["config", "core.excludesfile", "/dev/null"],
+    );
+    git_exec(
+      &site_work.join("content"),
+      &["config", "user.name", "Test User"],
+    );
+    git_exec(
+      &site_work.join("content"),
+      &["config", "user.email", "test@example.com"],
     );
     git_exec(&site_work, &["commit", "-m", "Add submodules"]);
     git_exec(&site_work, &["push", "origin", "master"]);
