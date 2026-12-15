@@ -44,7 +44,7 @@ website_repos = {
   "indic-dict": ["indic-dict.github.io"],
   "jyotisham": ["jyotisham.github.io"],
   "sanskrit": ["sanskrit.github.io"],
-  "sanskrit-coders": ["sanskrit-coders.github.io"],
+  "sanskrit-coders": ["llm-eval", "sanskrit-coders.github.io"],
   "subhAshita": ["subhAShita.github.io"],
   "vishvAsa": [
     "AgamaH",
