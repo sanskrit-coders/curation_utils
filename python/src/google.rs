@@ -408,6 +408,26 @@ impl GmailServiceCore {
         Ok(out)
     }
 
+    #[pyo3(signature = (thread_id, user_id="me"))]
+    fn get_thread_messages_full(
+        &self,
+        py: Python<'_>,
+        thread_id: &str,
+        user_id: &str,
+    ) -> PyResult<Vec<Py<PyAny>>> {
+        let guard = self.inner.lock().unwrap();
+        let rows = conv(guard.get_thread_messages_full(thread_id, user_id))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let d = PyDict::new(py);
+            for (k, v) in row {
+                d.set_item(k, v)?;
+            }
+            out.push(d.into_py_any(py)?);
+        }
+        Ok(out)
+    }
+
     #[pyo3(signature = (msg_id, format="minimal", user_id="me"))]
     fn get_message(
         &self,

@@ -343,3 +343,24 @@ def test_cli_send_to_self_mark_unread_and_fallback(tmp_path, monkeypatch, capsys
     assert fake.sent_bodies[0].get("labelIds") == ["UNREAD"]
     assert "labelIds" not in fake.sent_bodies[1]
     assert "UNREAD=True" in capsys.readouterr().out
+
+
+def test_get_thread_messages_include_body_flag():
+    calls = []
+
+    class FakeCore:
+        def get_thread_messages(self, thread_id, user_id="me"):
+            calls.append(("meta", thread_id, user_id))
+            return [{"id": "m1", "subject": "hi"}]
+
+        def get_thread_messages_full(self, thread_id, user_id="me"):
+            calls.append(("full", thread_id, user_id))
+            return [{"id": "m1", "subject": "hi", "body": "नमस्ते", "body_format": "plain"}]
+
+    svc = gmail._RustGmailService(FakeCore())
+    meta = gmail.get_thread_messages(svc, "t1")
+    full = gmail.get_thread_messages(svc, "t1", include_body=True)
+    assert calls == [("meta", "t1", "me"), ("full", "t1", "me")]
+    assert "body" not in meta[0]
+    assert full[0]["body"] == "नमस्ते"
+    assert full[0]["body_format"] == "plain"

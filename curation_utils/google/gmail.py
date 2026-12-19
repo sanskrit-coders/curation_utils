@@ -184,13 +184,19 @@ def get_thread_messages(
     thread_id: str,
     *,
     user_id: str = "me",
+    include_body: bool = False,
     max_retries: int = 5,
     base_backoff_seconds: float = 20.0,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> list[dict[str, str]]:
     if isinstance(service, _RustGmailService):
+        fn = (
+            (lambda: service._core.get_thread_messages_full(thread_id, user_id=user_id))
+            if include_body
+            else (lambda: service._core.get_thread_messages(thread_id, user_id=user_id))
+        )
         return call_with_backoff(
-            lambda: service._core.get_thread_messages(thread_id, user_id=user_id),
+            fn,
             max_retries=max_retries,
             base_backoff_seconds=base_backoff_seconds,
             sleep_fn=sleep_fn,

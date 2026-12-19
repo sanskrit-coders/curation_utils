@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE as B64_URL};
 use base64::Engine;
-use google_gmail1::api::Message;
+use google_gmail1::api::{Message, MessagePart};
 use google_gmail1::Gmail;
 use pulldown_cmark::{Event, Options, Parser};
 use regex::Regex;
@@ -798,6 +798,33 @@ impl GmailClient {
             .collect())
     }
 
+    /// Like `get_thread_messages`, but fetches `format="full"` and decodes the
+    /// best body part per message. Extra keys vs the metadata summarizer:
+    /// `body` (decoded text; plain preferred over html) and `body_format`
+    /// (`"plain"` / `"html"` / `""` when no text part exists).
+    pub fn get_thread_messages_full(
+        &self,
+        thread_id: &str,
+        user_id: &str,
+    ) -> Result<Vec<BTreeMap<String, String>>> {
+        let (_, detail) = self
+            .rt
+            .block_on(
+                self.hub
+                    .users()
+                    .threads_get(user_id, thread_id)
+                    .format("full")
+                    .doit(),
+            )
+            .map_err(|e| gmail_err(format!("Gmail threads.get (full) failed: {e}")))?;
+        Ok(detail
+            .messages
+            .unwrap_or_default()
+            .iter()
+            .map(summarize_full_api_message)
+            .collect())
+    }
+
     pub fn get_message(
         &self,
         msg_id: &str,
@@ -864,6 +891,92 @@ impl GmailClient {
             }
         }
         unreachable!()
+    }
+}
+
+fn summarize_full_api_message(msg: &Message) -> BTreeMap<String, String> {
+    let mut out = summarize_api_message(msg);
+    let (body, body_format) = msg
+        .payload
+        .as_ref()
+        .map(extract_gmail_body)
+        .unwrap_or_default();
+    out.insert("body".into(), body);
+    out.insert("body_format".into(), body_format);
+    out
+}
+
+fn part_charset(part: &MessagePart) -> Option<String> {
+    let headers = part.headers.as_ref()?;
+    for h in headers {
+        if h.name.as_deref().unwrap_or("").eq_ignore_ascii_case("Content-Type") {
+            let v = h.value.clone().unwrap_or_default();
+            for seg in v.split(';') {
+                let seg = seg.trim();
+                if let Some((k, val)) = seg.split_once('=') {
+                    if k.trim().eq_ignore_ascii_case("charset") {
+                        return Some(val.trim().trim_matches('"').to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn decode_part_bytes(part: &MessagePart, bytes: &[u8]) -> Option<String> {
+    if let Some(label) = part_charset(part) {
+        if let Some(enc) = encoding_rs::Encoding::for_label(label.as_bytes()) {
+            return Some(enc.decode(bytes).0.into_owned());
+        }
+    }
+    Some(String::from_utf8_lossy(bytes).into_owned())
+}
+
+fn collect_text_parts(part: &MessagePart, plain: &mut Vec<String>, html: &mut Vec<String>) {
+    let mime = part.mime_type.as_deref().unwrap_or("");
+    let is_attachment = part
+        .filename
+        .as_deref()
+        .map(|f| !f.is_empty())
+        .unwrap_or(false)
+        || part
+            .body
+            .as_ref()
+            .map(|b| b.attachment_id.is_some())
+            .unwrap_or(false);
+    if !is_attachment && (mime == "text/plain" || mime == "text/html") {
+        if let Some(bytes) = part.body.as_ref().and_then(|b| b.data.as_deref()) {
+            if !bytes.is_empty() {
+                if let Some(text) = decode_part_bytes(part, bytes) {
+                    if mime == "text/plain" {
+                        plain.push(text);
+                    } else {
+                        html.push(text);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(children) = &part.parts {
+        for child in children {
+            collect_text_parts(child, plain, html);
+        }
+    }
+}
+
+/// Best-effort body extraction: first-class format-tagged decoded text.
+/// Plain parts win over html; attachments are skipped. Returns
+/// `(body, "plain" | "html" | "")`.
+fn extract_gmail_body(payload: &MessagePart) -> (String, String) {
+    let (mut plain, mut html) = (Vec::new(), Vec::new());
+    collect_text_parts(payload, &mut plain, &mut html);
+    if !plain.is_empty() {
+        (plain.join("\n"), "plain".to_string())
+    } else if !html.is_empty() {
+        (html.join("\n"), "html".to_string())
+    } else {
+        (String::new(), String::new())
     }
 }
 
@@ -946,5 +1059,56 @@ mod tests {
         let decoded = String::from_utf8(B64_URL.decode(&built.raw).unwrap()).unwrap();
         assert!(decoded.contains("multipart/alternative"));
         assert!(decoded.contains("In-Reply-To: <p1@mail>"));
+    }
+
+    #[test]
+    fn test_extract_gmail_body_prefers_plain_and_skips_attachments() {
+        use google_gmail1::api::{MessagePartBody, MessagePartHeader};
+        let attach = MessagePart {
+            mime_type: Some("text/plain".into()),
+            filename: Some("note.txt".into()),
+            body: Some(MessagePartBody {
+                data: Some(b"IGNORE".to_vec()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let html_part = MessagePart {
+            mime_type: Some("text/html".into()),
+            body: Some(MessagePartBody {
+                data: Some("<p>नमस्ते</p>".as_bytes().to_vec()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let plain_part = MessagePart {
+            mime_type: Some("text/plain".into()),
+            headers: Some(vec![MessagePartHeader {
+                name: Some("Content-Type".into()),
+                value: Some("text/plain; charset=\"utf-8\"".into()),
+            }]),
+            body: Some(MessagePartBody {
+                data: Some("नमस्ते plain".as_bytes().to_vec()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let multi = MessagePart {
+            mime_type: Some("multipart/alternative".into()),
+            parts: Some(vec![attach.clone(), html_part.clone(), plain_part]),
+            ..Default::default()
+        };
+        let (b, fmt) = extract_gmail_body(&multi);
+        assert_eq!(fmt, "plain");
+        assert_eq!(b, "नमस्ते plain");
+
+        let html_only = MessagePart {
+            mime_type: Some("multipart/mixed".into()),
+            parts: Some(vec![attach, html_part]),
+            ..Default::default()
+        };
+        let (b2, fmt2) = extract_gmail_body(&html_only);
+        assert_eq!(fmt2, "html");
+        assert_eq!(b2, "<p>नमस्ते</p>");
     }
 }
