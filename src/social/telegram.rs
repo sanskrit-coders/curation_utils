@@ -11,10 +11,12 @@ use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use grammers_client::media::Media;
 use grammers_client::message::InputMessage;
 use grammers_client::peer::Peer;
+use grammers_client::client::PasswordToken;
 use grammers_client::{Client, SignInError};
-use grammers_mtsender::SenderPool;
+use grammers_mtsender::{InvocationError, SenderPool, SenderPoolHandle};
 use grammers_session::storages::SqliteSession;
 use grammers_session::types::PeerRef;
+use grammers_session::Session;
 use grammers_tl_types as tl;
 use qrcode::QrCode;
 use serde::{Deserialize, Serialize};
@@ -575,7 +577,9 @@ fn chmod_0600(path: &Path) {
     }
 }
 
-async fn connect_client(creds: &TelegramCredentials) -> Result<(Client, PathBuf)> {
+async fn connect_client_with_session(
+    creds: &TelegramCredentials,
+) -> Result<(Client, Arc<SqliteSession>, SenderPoolHandle, PathBuf)> {
     let sess_path = grammers_session_path(&creds.session_file);
     if let Some(parent) = sess_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -586,8 +590,14 @@ async fn connect_client(creds: &TelegramCredentials) -> Result<(Client, PathBuf)
             .map_err(|e| tg_err(format!("Failed opening Telegram session {}: {e}", sess_path.display())))?,
     );
     let SenderPool { runner, handle, .. } = SenderPool::new(Arc::clone(&session), creds.api_id);
+    let thin_handle = handle.thin.clone();
     let client = Client::new(handle);
     tokio::spawn(runner.run());
+    Ok((client, session, thin_handle, sess_path))
+}
+
+async fn connect_client(creds: &TelegramCredentials) -> Result<(Client, PathBuf)> {
+    let (client, _, _, sess_path) = connect_client_with_session(creds).await?;
     Ok((client, sess_path))
 }
 
@@ -688,6 +698,21 @@ fn prompt_line(prompt_text: &str) -> Result<String> {
     Ok(line.trim().to_string())
 }
 
+async fn complete_qr_2fa(client: &Client) -> Result<()> {
+    let pw_raw: tl::types::account::Password = client
+        .invoke(&tl::functions::account::GetPassword {})
+        .await
+        .map_err(|e| tg_err(format!("GetPassword failed: {e}")))?
+        .into();
+    let pw_tok = PasswordToken::new(pw_raw);
+    let pw = prompt_line("Telegram 2FA password: ")?;
+    client
+        .check_password(pw_tok, pw.trim())
+        .await
+        .map_err(|e| tg_err(format!("2FA check_password failed: {e}")))?;
+    Ok(())
+}
+
 pub fn auth_sync(
     creds: &TelegramCredentials,
     use_qr: bool,
@@ -695,7 +720,7 @@ pub fn auth_sync(
 ) -> Result<Map<String, Value>> {
     let rt = runtime()?;
     rt.block_on(async {
-        let (client, sess_path) = connect_client(creds).await?;
+        let (client, session, pool_handle, sess_path) = connect_client_with_session(creds).await?;
         if !client
             .is_authorized()
             .await
@@ -704,14 +729,33 @@ pub fn auth_sync(
             if use_qr {
                 let deadline = std::time::Instant::now() + Duration::from_secs(timeout_seconds);
                 loop {
-                    let res = client
+                    let res = match client
                         .invoke(&tl::functions::auth::ExportLoginToken {
                             api_id: creds.api_id,
                             api_hash: creds.api_hash.clone(),
                             except_ids: vec![],
                         })
                         .await
-                        .map_err(|e| tg_err(format!("ExportLoginToken failed: {e}")))?;
+                    {
+                        Ok(r) => r,
+                        Err(InvocationError::Rpc(ref err)) if err.code == 303 => {
+                            if let Some(new_dc) = err.value.map(|v| v as i32) {
+                                let old_dc = session.home_dc_id().unwrap_or(2);
+                                pool_handle.disconnect_from_dc(old_dc);
+                                session
+                                    .set_home_dc_id(new_dc)
+                                    .await
+                                    .map_err(|e| tg_err(format!("set_home_dc_id({new_dc}) failed: {e}")))?;
+                                continue;
+                            }
+                            return Err(tg_err(format!("ExportLoginToken failed: {err:?}")));
+                        }
+                        Err(InvocationError::Rpc(ref err)) if err.name == "SESSION_PASSWORD_NEEDED" => {
+                            complete_qr_2fa(&client).await?;
+                            break;
+                        }
+                        Err(e) => return Err(tg_err(format!("ExportLoginToken failed: {e}"))),
+                    };
                     match res {
                         tl::enums::auth::LoginToken::Token(tok) => {
                             let url = format!("tg://login?token={}", URL_SAFE_NO_PAD.encode(&tok.token));
@@ -727,15 +771,36 @@ pub fn auth_sync(
                             if std::time::Instant::now() >= deadline {
                                 return Err(tg_err(format!("Telegram QR login timed out after {timeout_seconds}s")));
                             }
-                            tokio::time::sleep(Duration::from_secs(3)).await;
+                            tokio::time::sleep(Duration::from_secs(2)).await;
                         }
                         tl::enums::auth::LoginToken::MigrateTo(mig) => {
-                            let _ = client
+                            let old_dc = session.home_dc_id().unwrap_or(2);
+                            pool_handle.disconnect_from_dc(old_dc);
+                            session
+                                .set_home_dc_id(mig.dc_id)
+                                .await
+                                .map_err(|e| tg_err(format!("set_home_dc_id({}) failed: {e}", mig.dc_id)))?;
+                            match client
                                 .invoke(&tl::functions::auth::ImportLoginToken {
                                     token: mig.token,
                                 })
-                                .await;
-                            break;
+                                .await
+                            {
+                                Ok(tl::enums::auth::LoginToken::Success(_)) => break,
+                                Ok(_) => continue,
+                                Err(InvocationError::Rpc(ref err))
+                                    if err.name == "AUTH_TOKEN_EXPIRED" =>
+                                {
+                                    continue;
+                                }
+                                Err(InvocationError::Rpc(ref err))
+                                    if err.name == "SESSION_PASSWORD_NEEDED" =>
+                                {
+                                    complete_qr_2fa(&client).await?;
+                                    break;
+                                }
+                                Err(e) => return Err(tg_err(format!("ImportLoginToken failed: {e}"))),
+                            }
                         }
                         tl::enums::auth::LoginToken::Success(_) => break,
                     }
