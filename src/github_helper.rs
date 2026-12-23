@@ -113,6 +113,7 @@ pub fn reg_repos() -> Vec<(&'static str, &'static [&'static str])> {
         "tadeva-maNipravALa-ocr",
         "video_curation",
         "vscode_san",
+        "xpdf-rtf",
       ],
     ),
     (
@@ -185,11 +186,13 @@ pub fn reg_repos() -> Vec<(&'static str, &'static [&'static str])> {
       "indic-transliteration",
       &[
         "detect.js",
+        "font_converter",
         "indic_transliteration_py",
         "indic_transliteration_scala",
         "keyman-keyboards",
         "m17n-db-indic",
         "sanscript.js",
+        "sanscript.rust",
         "sanskrit-fonts",
       ],
     ),

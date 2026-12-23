@@ -119,9 +119,16 @@ class _RustGmailService:
     def messages(self):
         return self
 
-    def get(self, userId: str = "me", id: str = "", format: str = "minimal"):
+    def get(self, userId: str = "me", id: str = "", format: str = "minimal", messageId: str = ""):
         core = self._core
+        if getattr(self, "_is_attachments", False):
+            return type("_Call", (), {"execute": lambda _s: {"data": base64.urlsafe_b64encode(core.get_attachment(messageId, id, user_id=userId)).decode("ascii")}})()
         return type("_Call", (), {"execute": lambda _s: core.get_message(id, format=format, user_id=userId)})()
+
+    def attachments(self):
+        att = _RustGmailService(self._core)
+        att._is_attachments = True
+        return att
 
     def send(self, userId: str = "me", body: Mapping[str, Any] | None = None):
         core = self._core
@@ -157,6 +164,13 @@ def list_messages(service, query: str, max_results: int = 5, user_id: str = "me"
 def find_latest_message(service, query: str, user_id: str = "me") -> dict[str, str] | None:
     matches = list_messages(service, query=query, max_results=1, user_id=user_id)
     return matches[0] if matches else None
+
+
+def get_attachment(service, msg_id: str, attachment_id: str, user_id: str = "me") -> bytes:
+    if isinstance(service, _RustGmailService):
+        return service._core.get_attachment(msg_id, attachment_id, user_id=user_id)
+    resp = service.users().messages().attachments().get(userId=user_id, messageId=msg_id, id=attachment_id).execute()
+    return base64.urlsafe_b64decode(resp.get("data", ""))
 
 
 def list_threads(

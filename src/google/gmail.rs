@@ -678,7 +678,14 @@ impl GmailClient {
     pub fn get_profile(&self, user_id: &str) -> Result<Value> {
         let (_, profile) = self
             .rt
-            .block_on(self.hub.users().get_profile(user_id).doit())
+            .block_on(
+                self.hub
+                    .users()
+                    .get_profile(user_id)
+                    .clear_scopes()
+                    .add_scope(google_gmail1::api::Scope::Readonly)
+                    .doit(),
+            )
             .map_err(|e| gmail_err(format!("Gmail get_profile failed: {e}")))?;
         serde_json::to_value(profile).map_err(|e| gmail_err(e.to_string()))
     }
@@ -697,6 +704,8 @@ impl GmailClient {
                     .messages_list(user_id)
                     .q(query)
                     .max_results(max_results)
+                    .clear_scopes()
+                    .add_scope(google_gmail1::api::Scope::Readonly)
                     .doit(),
             )
             .map_err(|e| gmail_err(format!("Gmail messages.list failed: {e}")))?;
@@ -707,7 +716,9 @@ impl GmailClient {
                 .hub
                 .users()
                 .messages_get(user_id, &id)
-                .format("metadata");
+                .format("metadata")
+                .clear_scopes()
+                .add_scope(google_gmail1::api::Scope::Readonly);
             for h in METADATA_HEADERS {
                 call = call.add_metadata_headers(h);
             }
@@ -744,7 +755,9 @@ impl GmailClient {
                 .users()
                 .threads_list(user_id)
                 .q(query)
-                .max_results(page_size);
+                .max_results(page_size)
+                .clear_scopes()
+                .add_scope(google_gmail1::api::Scope::Readonly);
             if let Some(pt) = page_token.as_deref() {
                 call = call.page_token(pt);
             }
@@ -782,7 +795,9 @@ impl GmailClient {
             .hub
             .users()
             .threads_get(user_id, thread_id)
-            .format("metadata");
+            .format("metadata")
+            .clear_scopes()
+            .add_scope(google_gmail1::api::Scope::Readonly);
         for h in METADATA_HEADERS {
             call = call.add_metadata_headers(h);
         }
@@ -814,6 +829,8 @@ impl GmailClient {
                     .users()
                     .threads_get(user_id, thread_id)
                     .format("full")
+                    .clear_scopes()
+                    .add_scope(google_gmail1::api::Scope::Readonly)
                     .doit(),
             )
             .map_err(|e| gmail_err(format!("Gmail threads.get (full) failed: {e}")))?;
@@ -838,10 +855,32 @@ impl GmailClient {
                     .users()
                     .messages_get(user_id, msg_id)
                     .format(format)
+                    .clear_scopes()
+                    .add_scope(google_gmail1::api::Scope::Readonly)
                     .doit(),
             )
             .map_err(|e| gmail_err(format!("Gmail messages.get failed: {e}")))?;
         serde_json::to_value(detail).map_err(|e| gmail_err(e.to_string()))
+    }
+
+    pub fn get_attachment(
+        &self,
+        msg_id: &str,
+        attachment_id: &str,
+        user_id: &str,
+    ) -> Result<Vec<u8>> {
+        let (_, body) = self
+            .rt
+            .block_on(
+                self.hub
+                    .users()
+                    .messages_attachments_get(user_id, msg_id, attachment_id)
+                    .clear_scopes()
+                    .add_scope(google_gmail1::api::Scope::Readonly)
+                    .doit(),
+            )
+            .map_err(|e| gmail_err(format!("Gmail messages.attachments.get failed: {e}")))?;
+        Ok(body.data.unwrap_or_default())
     }
 
     pub fn send_raw(
@@ -865,6 +904,8 @@ impl GmailClient {
                 self.hub
                     .users()
                     .messages_send(msg, user_id)
+                    .clear_scopes()
+                    .add_scope(google_gmail1::api::Scope::Send)
                     .upload(empty, mime_type),
             )
             .map_err(|e| gmail_err(format!("Gmail messages.send failed: {e}")))?;

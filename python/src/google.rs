@@ -441,6 +441,19 @@ impl GmailServiceCore {
         json_to_py(py, &val)
     }
 
+    #[pyo3(signature = (msg_id, attachment_id, user_id="me"))]
+    fn get_attachment(
+        &self,
+        py: Python<'_>,
+        msg_id: &str,
+        attachment_id: &str,
+        user_id: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let guard = self.inner.lock().unwrap();
+        let data = conv(guard.get_attachment(msg_id, attachment_id, user_id))?;
+        Ok(pyo3::types::PyBytes::new(py, &data).into_any().unbind())
+    }
+
     #[pyo3(signature = (raw_b64url, thread_id=None, user_id="me", label_ids=None))]
     fn send_raw(
         &self,
