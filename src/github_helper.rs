@@ -2368,6 +2368,688 @@ pub fn format_workflow_upgrade_summary(results: &[WorkflowUpgradeResult], git_ba
   }
 }
 
+// ---------- Theme submodule rollout ----------
+
+pub const DEFAULT_THEME_SUBMODULE_PATH: &str = "themes/sanskrit-documentation-theme-hugo";
+pub const DEFAULT_CANONICAL_THEME_SUBPATH: &str = "vishvAsa/notes/themes/sanskrit-documentation-theme-hugo";
+pub const DEFAULT_HUGO_SPOT_CHECK_SITES: &[&str] = &[
+  "rahaShTippanyaH",
+  "mImAMsA",
+  "mahAbhAratam",
+  "vedAH_Rk",
+  "vedAH_yajuH",
+  "purANam_vaiShNavam",
+  "jyotisham.github.io",
+  "sanskrit.github.io",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HugoCheckMode {
+  Default,
+  All,
+  None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThemeUpdateStatus {
+  Clean,
+  DryRun,
+  Updated,
+  Pushed,
+  Skipped,
+  Error,
+}
+
+impl ThemeUpdateStatus {
+  pub fn as_str(&self) -> &'static str {
+    match self {
+      ThemeUpdateStatus::Clean => "clean",
+      ThemeUpdateStatus::DryRun => "dry_run",
+      ThemeUpdateStatus::Updated => "updated",
+      ThemeUpdateStatus::Pushed => "pushed",
+      ThemeUpdateStatus::Skipped => "skipped",
+      ThemeUpdateStatus::Error => "error",
+    }
+  }
+}
+
+#[derive(Debug, Clone)]
+pub struct ThemeUpdateOptions {
+  pub theme_subpath: String,
+  pub target: Option<String>,
+  pub canonical_theme_dir: Option<PathBuf>,
+  pub apply: bool,
+  pub push: bool,
+  pub fetch: bool,
+  pub allow_ahead: bool,
+  pub hugo_check: HugoCheckMode,
+  pub commit_message: Option<String>,
+  pub max_workers: usize,
+}
+
+impl Default for ThemeUpdateOptions {
+  fn default() -> Self {
+    Self {
+      theme_subpath: DEFAULT_THEME_SUBMODULE_PATH.to_string(),
+      target: None,
+      canonical_theme_dir: None,
+      apply: false,
+      push: false,
+      fetch: true,
+      allow_ahead: false,
+      hugo_check: HugoCheckMode::Default,
+      commit_message: None,
+      max_workers: 4,
+    }
+  }
+}
+
+#[derive(Debug, Clone)]
+pub struct ThemeUpdateResult {
+  pub repo_path: PathBuf,
+  pub branch: Option<String>,
+  pub status: ThemeUpdateStatus,
+  pub old_sha: Option<String>,
+  pub target_sha: Option<String>,
+  pub fast_forwarded_parent: bool,
+  pub hugo_checked: bool,
+  pub commit_sha: Option<String>,
+  pub warnings: Vec<String>,
+  pub error: Option<String>,
+}
+
+struct TempHugoDest {
+  path: PathBuf,
+}
+
+impl TempHugoDest {
+  fn new(site_name: &str) -> Result<Self, String> {
+    let base = if Path::new("/tmp/opencode").is_dir() {
+      PathBuf::from("/tmp/opencode")
+    } else {
+      std::env::temp_dir()
+    };
+    let nanos = std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .map(|d| d.as_nanos())
+      .unwrap_or(0);
+    let safe_name: String = site_name
+      .chars()
+      .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+      .collect();
+    let path = base.join(format!("hugo_check_{safe_name}_{}_{}", std::process::id(), nanos));
+    fs::create_dir_all(&path).map_err(|e| format!("Failed to create temp hugo dir {}: {e}", path.display()))?;
+    Ok(Self { path })
+  }
+}
+
+impl Drop for TempHugoDest {
+  fn drop(&mut self) {
+    let _ = fs::remove_dir_all(&self.path);
+  }
+}
+
+fn parse_gitlink_sha(repo_path: &Path, sub_rel: &str) -> Option<String> {
+  let out = run_git(repo_path, &["ls-files", "--stage", "--", sub_rel]).ok()?;
+  if !out.status.success() {
+    return None;
+  }
+  let txt = String::from_utf8_lossy(&out.stdout);
+  for line in txt.lines() {
+    if !line.starts_with("160000 ") {
+      continue;
+    }
+    let meta = line.split('\t').next().unwrap_or("");
+    let mut parts = meta.split_whitespace();
+    let _mode = parts.next();
+    if let Some(oid) = parts.next() {
+      return Some(oid.to_string());
+    }
+  }
+  None
+}
+
+fn rev_parse_commit(repo_path: &Path, rev: &str) -> Option<String> {
+  let spec = format!("{rev}^{{commit}}");
+  let out = run_git(repo_path, &["rev-parse", "--verify", "--quiet", &spec]).ok()?;
+  if out.status.success() {
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !sha.is_empty() {
+      return Some(sha);
+    }
+  }
+  None
+}
+
+fn get_staged_paths(repo_path: &Path) -> Result<Vec<String>, String> {
+  let out = run_git(repo_path, &["diff", "--cached", "--name-only"])
+    .map_err(|e| format!("git diff --cached failed: {e}"))?;
+  if !out.status.success() {
+    return Err(format!(
+      "git diff --cached failed: {}",
+      String::from_utf8_lossy(&out.stderr).trim()
+    ));
+  }
+  Ok(
+    String::from_utf8_lossy(&out.stdout)
+      .lines()
+      .map(|s| s.trim().to_string())
+      .filter(|s| !s.is_empty())
+      .collect(),
+  )
+}
+
+pub fn resolve_theme_target(
+  git_base: &Path,
+  opts: &ThemeUpdateOptions,
+) -> Result<String, String> {
+  let canonical = opts
+    .canonical_theme_dir
+    .clone()
+    .unwrap_or_else(|| git_base.join(DEFAULT_CANONICAL_THEME_SUBPATH));
+
+  if let Some(ref target) = opts.target {
+    if is_git_repo_root(&canonical) {
+      if let Some(sha) = rev_parse_commit(&canonical, target) {
+        return Ok(sha);
+      }
+    }
+    return Ok(target.clone());
+  }
+
+  if !is_git_repo_root(&canonical) {
+    return Err(format!(
+      "Canonical theme checkout not found at {}; pass --target <sha>",
+      canonical.display()
+    ));
+  }
+  let dirty = get_git_status_entries(&canonical, true)?;
+  let real_dirty: Vec<_> = dirty
+    .into_iter()
+    .filter(|e| !(e.xy == "??" && is_ignored_junk(&e.path)))
+    .collect();
+  if !real_dirty.is_empty() {
+    return Err(format!(
+      "Canonical theme checkout {} has {} uncommitted change(s); commit and push first or pass --target",
+      canonical.display(),
+      real_dirty.len()
+    ));
+  }
+  if opts.fetch {
+    let (branch, remote, upstream) = get_branch_and_remote(&canonical);
+    if let (Some(br), Some(rem)) = (branch.as_deref(), remote.as_deref()) {
+      let _ = run_git(&canonical, &["fetch", rem, br]);
+      let tref = upstream.or_else(|| get_remote_default_ref(&canonical, rem, br));
+      if let Some(ref tr) = tref {
+        if let Some((ahead, _behind)) = get_ahead_behind(&canonical, tr) {
+          if ahead > 0 {
+            return Err(format!(
+              "Canonical theme checkout {} is ahead of {tr} by {ahead} commit(s); push first",
+              canonical.display()
+            ));
+          }
+        }
+      }
+    }
+  }
+  rev_parse_commit(&canonical, "HEAD")
+    .ok_or_else(|| format!("Failed to resolve HEAD in {}", canonical.display()))
+}
+
+fn should_hugo_check(repo_path: &Path, mode: HugoCheckMode) -> bool {
+  match mode {
+    HugoCheckMode::All => true,
+    HugoCheckMode::None => false,
+    HugoCheckMode::Default => {
+      let name = repo_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+      DEFAULT_HUGO_SPOT_CHECK_SITES.contains(&name)
+    }
+  }
+}
+
+fn run_hugo_spot_check(repo_path: &Path, hugo_lock: &Mutex<()>) -> Result<(), String> {
+  let site_name = repo_path
+    .file_name()
+    .and_then(|s| s.to_str())
+    .unwrap_or("site");
+  let _guard = hugo_lock.lock().unwrap();
+  let dest = TempHugoDest::new(site_name)?;
+  let out = Command::new("hugo")
+    .arg("--source")
+    .arg(repo_path)
+    .arg("--destination")
+    .arg(&dest.path)
+    .output()
+    .map_err(|e| format!("Failed to spawn hugo: {e}"))?;
+  if !out.status.success() {
+    let stderr_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let stdout_txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let msg = if !stderr_txt.is_empty() { stderr_txt } else { stdout_txt };
+    return Err(format!("hugo build failed: {msg}"));
+  }
+  Ok(())
+}
+
+fn theme_err(res: &mut ThemeUpdateResult, msg: String) -> ThemeUpdateStatus {
+  res.error = Some(msg);
+  ThemeUpdateStatus::Error
+}
+
+fn update_theme_submodule_in_site(
+  repo_path: &Path,
+  target_ref_or_sha: &str,
+  opts: &ThemeUpdateOptions,
+  hugo_lock: &Mutex<()>,
+) -> ThemeUpdateResult {
+  let theme_dir = repo_path.join(&opts.theme_subpath);
+  let mut res = ThemeUpdateResult {
+    repo_path: repo_path.to_path_buf(),
+    branch: None,
+    status: ThemeUpdateStatus::Clean,
+    old_sha: None,
+    target_sha: None,
+    fast_forwarded_parent: false,
+    hugo_checked: false,
+    commit_sha: None,
+    warnings: Vec::new(),
+    error: None,
+  };
+
+  if !is_git_repo_root(repo_path) || !is_git_repo_root(&theme_dir) {
+    res.status = ThemeUpdateStatus::Skipped;
+    return res;
+  }
+
+  let (branch, remote, upstream) = get_branch_and_remote(repo_path);
+  res.branch = branch.clone();
+  let Some(branch_s) = branch.as_deref() else {
+    res.status = theme_err(&mut res, "Parent repo is in detached HEAD state".to_string());
+    return res;
+  };
+  let Some(remote_s) = remote.as_deref() else {
+    res.status = theme_err(&mut res, format!("No remote configured for branch '{branch_s}'"));
+    return res;
+  };
+
+  match get_staged_paths(repo_path) {
+    Ok(staged) if !staged.is_empty() => {
+      res.status = theme_err(
+        &mut res,
+        format!("Parent repo has staged changes ({}); refusing to commit", staged.join(", ")),
+      );
+      return res;
+    }
+    Err(e) => {
+      res.status = theme_err(&mut res, e);
+      return res;
+    }
+    _ => {}
+  }
+
+  match get_git_status_entries(&theme_dir, true) {
+    Ok(entries) => {
+      let dirty: Vec<_> = entries
+        .into_iter()
+        .filter(|e| !(e.xy == "??" && is_ignored_junk(&e.path)))
+        .collect();
+      if !dirty.is_empty() {
+        res.status = theme_err(
+          &mut res,
+          format!("Theme submodule has {} dirty file(s)", dirty.len()),
+        );
+        return res;
+      }
+    }
+    Err(e) => {
+      res.status = theme_err(&mut res, format!("Theme submodule status failed: {e}"));
+      return res;
+    }
+  }
+
+  let sub_remote = get_branch_and_remote(&theme_dir)
+    .1
+    .unwrap_or_else(|| "origin".to_string());
+
+  if opts.fetch {
+    if let Err(e) = run_git_checked(repo_path, &["fetch", remote_s]) {
+      res.status = theme_err(&mut res, e);
+      return res;
+    }
+    if let Err(e) = run_git_checked(&theme_dir, &["fetch", &sub_remote, "master"]) {
+      if let Err(e2) = run_git_checked(&theme_dir, &["fetch", &sub_remote]) {
+        res.status = theme_err(&mut res, format!("{e}; fallback fetch failed: {e2}"));
+        return res;
+      }
+    }
+  }
+
+  let Some(target_sha) = rev_parse_commit(&theme_dir, target_ref_or_sha) else {
+    res.status = theme_err(
+      &mut res,
+      format!("Target '{target_ref_or_sha}' not found in theme submodule"),
+    );
+    return res;
+  };
+  res.target_sha = Some(target_sha.clone());
+
+  let sub_head = rev_parse_commit(&theme_dir, "HEAD");
+  let gitlink_sha = parse_gitlink_sha(repo_path, &opts.theme_subpath);
+  res.old_sha = gitlink_sha.clone().or_else(|| sub_head.clone());
+
+  let target_ref = upstream.or_else(|| get_remote_default_ref(repo_path, remote_s, branch_s));
+  let (ahead, behind) = target_ref
+    .as_deref()
+    .and_then(|tr| get_ahead_behind(repo_path, tr))
+    .unwrap_or((0, 0));
+
+  let sub_matches = sub_head.as_deref() == Some(target_sha.as_str());
+  let gitlink_matches = gitlink_sha.as_deref() == Some(target_sha.as_str());
+  if sub_matches && gitlink_matches && ahead == 0 && behind == 0 {
+    res.status = ThemeUpdateStatus::Clean;
+    return res;
+  }
+  if sub_matches && gitlink_matches && behind == 0 && (ahead == 0 || !opts.push) {
+    if ahead > 0 {
+      res
+        .warnings
+        .push(format!("Already at target; parent is ahead by {ahead} commit(s)"));
+    }
+    res.status = ThemeUpdateStatus::Clean;
+    return res;
+  }
+
+  if ahead > 0 && !opts.allow_ahead {
+    res.status = theme_err(
+      &mut res,
+      format!(
+        "Parent branch is ahead of {} by {ahead} commit(s); pass --allow-ahead",
+        target_ref.as_deref().unwrap_or("upstream")
+      ),
+    );
+    return res;
+  }
+
+  if !opts.apply && !opts.push {
+    if behind > 0 {
+      res
+        .warnings
+        .push(format!("parent behind by {behind} commit(s); would fast-forward"));
+    }
+    if sub_matches && !gitlink_matches {
+      res
+        .warnings
+        .push("submodule HEAD already at target; parent gitlink needs commit".to_string());
+    }
+    res.status = ThemeUpdateStatus::DryRun;
+    return res;
+  }
+
+  if behind > 0 {
+    let Some(ref tref) = target_ref else {
+      res.status = theme_err(&mut res, "Parent behind upstream without target ref".to_string());
+      return res;
+    };
+    let parent_entries = match get_git_status_entries(repo_path, true) {
+      Ok(e) => e,
+      Err(e) => {
+        res.status = theme_err(&mut res, e);
+        return res;
+      }
+    };
+    let sub_paths = get_submodule_paths(repo_path);
+    let blockers: Vec<String> = parent_entries
+      .into_iter()
+      .filter(|e| {
+        if e.xy == "AD" {
+          return true;
+        }
+        if e.xy == "??" {
+          return false;
+        }
+        !sub_paths.contains(e.path.trim_end_matches('/'))
+      })
+      .map(|e| format!("{} {}", e.xy, e.path))
+      .collect();
+    if !blockers.is_empty() {
+      res.status = theme_err(
+        &mut res,
+        format!(
+          "Parent is behind {tref} by {behind} commit(s) with dirty tracked files: {}",
+          blockers.join(", ")
+        ),
+      );
+      return res;
+    }
+    if let Err(e) = run_git_checked(repo_path, &["merge", "--ff-only", tref]) {
+      res.status = theme_err(&mut res, e);
+      return res;
+    }
+    res.fast_forwarded_parent = true;
+  }
+
+  let post_ff_gitlink = parse_gitlink_sha(repo_path, &opts.theme_subpath);
+  let post_ff_sub_head = rev_parse_commit(&theme_dir, "HEAD");
+  if post_ff_sub_head.as_deref() != Some(target_sha.as_str()) {
+    let (sub_branch, _, _) = get_branch_and_remote(&theme_dir);
+    if sub_branch.is_none() {
+      let has_master = run_git(&theme_dir, &["rev-parse", "--verify", "--quiet", "refs/heads/master"])
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+      if has_master {
+        if let Err(e) = run_git_checked(&theme_dir, &["checkout", "master"]) {
+          res.status = theme_err(&mut res, e);
+          return res;
+        }
+      } else if let Err(e) = run_git_checked(&theme_dir, &["checkout", "-B", "master", &target_sha]) {
+        res.status = theme_err(&mut res, e);
+        return res;
+      }
+    }
+    if let Err(e) = run_git_checked(&theme_dir, &["merge", "--ff-only", &target_sha]) {
+      res.status = theme_err(&mut res, e);
+      return res;
+    }
+  }
+
+  let needs_commit = run_git(
+    repo_path,
+    &["diff", "--name-only", "--", &opts.theme_subpath],
+  )
+  .map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+  .unwrap_or(post_ff_gitlink.as_deref() != Some(target_sha.as_str()));
+
+  if !needs_commit {
+    if opts.push {
+      let (ahead_now, _) = target_ref
+        .as_deref()
+        .and_then(|tr| get_ahead_behind(repo_path, tr))
+        .unwrap_or((0, 0));
+      if ahead_now > 0 {
+        if let Err(e) = run_git_checked(repo_path, &["push", remote_s, branch_s]) {
+          res.status = theme_err(&mut res, e);
+          return res;
+        }
+        res.commit_sha = rev_parse_commit(repo_path, "HEAD");
+        res.status = ThemeUpdateStatus::Pushed;
+        return res;
+      }
+    }
+    res.status = ThemeUpdateStatus::Clean;
+    return res;
+  }
+
+  if should_hugo_check(repo_path, opts.hugo_check) {
+    if let Err(e) = run_hugo_spot_check(repo_path, hugo_lock) {
+      res.status = theme_err(&mut res, e);
+      return res;
+    }
+    res.hugo_checked = true;
+  }
+
+  let short_sha: String = target_sha.chars().take(7).collect();
+  let msg = opts
+    .commit_message
+    .clone()
+    .unwrap_or_else(|| format!("Update theme submodule to {short_sha}"));
+  match run_git_with_pathspec(
+    repo_path,
+    &["commit", "--only", "-m", &msg],
+    &[opts.theme_subpath.clone()],
+  ) {
+    Ok(c) if c.status.success() => {}
+    Ok(c) => {
+      let stderr_txt = String::from_utf8_lossy(&c.stderr).trim().to_string();
+      let stdout_txt = String::from_utf8_lossy(&c.stdout).trim().to_string();
+      let err = if !stderr_txt.is_empty() { stderr_txt } else { stdout_txt };
+      res.status = theme_err(&mut res, format!("git commit --only failed: {err}"));
+      return res;
+    }
+    Err(e) => {
+      res.status = theme_err(&mut res, format!("git commit --only spawn failed: {e}"));
+      return res;
+    }
+  }
+
+  res.commit_sha = rev_parse_commit(repo_path, "HEAD");
+
+  if !opts.push {
+    res.status = ThemeUpdateStatus::Updated;
+    return res;
+  }
+
+  if let Err(e) = run_git_checked(repo_path, &["push", remote_s, branch_s]) {
+    res.status = theme_err(&mut res, e);
+    return res;
+  }
+  res.status = ThemeUpdateStatus::Pushed;
+  res
+}
+
+pub fn update_theme_submodules(
+  git_base: &Path,
+  repo_paths: &[PathBuf],
+  opts: &ThemeUpdateOptions,
+) -> Vec<ThemeUpdateResult> {
+  let target_ref_or_sha = match resolve_theme_target(git_base, opts) {
+    Ok(t) => t,
+    Err(e) => {
+      return repo_paths
+        .iter()
+        .map(|p| ThemeUpdateResult {
+          repo_path: p.clone(),
+          branch: None,
+          status: ThemeUpdateStatus::Error,
+          old_sha: None,
+          target_sha: None,
+          fast_forwarded_parent: false,
+          hugo_checked: false,
+          commit_sha: None,
+          warnings: Vec::new(),
+          error: Some(e.clone()),
+        })
+        .collect();
+    }
+  };
+
+  let hugo_lock = Mutex::new(());
+  let max_workers = opts.max_workers.max(1);
+  if max_workers <= 1 || repo_paths.len() <= 1 {
+    return repo_paths
+      .iter()
+      .map(|p| update_theme_submodule_in_site(p, &target_ref_or_sha, opts, &hugo_lock))
+      .collect();
+  }
+
+  let indexed: Vec<(usize, PathBuf)> = repo_paths.iter().cloned().enumerate().collect();
+  let total = indexed.len();
+  let queue = Mutex::new(indexed.into_iter());
+  let out: Mutex<Vec<(usize, ThemeUpdateResult)>> = Mutex::new(Vec::with_capacity(total));
+  let n_workers = max_workers.min(total).max(1);
+
+  std::thread::scope(|s| {
+    for _ in 0..n_workers {
+      s.spawn(|| loop {
+        let next = {
+          let mut q = queue.lock().unwrap();
+          q.next()
+        };
+        let Some((idx, path)) = next else { break };
+        let res = update_theme_submodule_in_site(&path, &target_ref_or_sha, opts, &hugo_lock);
+        out.lock().unwrap().push((idx, res));
+      });
+    }
+  });
+
+  let mut collected = out.into_inner().unwrap();
+  collected.sort_by_key(|(idx, _)| *idx);
+  collected.into_iter().map(|(_, r)| r).collect()
+}
+
+pub fn format_theme_update_summary(results: &[ThemeUpdateResult], git_base: &Path) -> String {
+  let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+  let mut lines = Vec::new();
+  for r in results {
+    *counts.entry(r.status.as_str()).or_insert(0) += 1;
+    if (r.status == ThemeUpdateStatus::Clean || r.status == ThemeUpdateStatus::Skipped)
+      && r.warnings.is_empty()
+    {
+      continue;
+    }
+    let rel = rel_display(&r.repo_path, git_base);
+    let br = r.branch.as_deref().unwrap_or("DETACHED");
+    let old_s = r
+      .old_sha
+      .as_deref()
+      .map(|s| s.chars().take(7).collect::<String>())
+      .unwrap_or_else(|| "?".to_string());
+    let tgt_s = r
+      .target_sha
+      .as_deref()
+      .map(|s| s.chars().take(7).collect::<String>())
+      .unwrap_or_else(|| "?".to_string());
+    let mut extras = Vec::new();
+    if r.fast_forwarded_parent {
+      extras.push("ff-parent".to_string());
+    }
+    if r.hugo_checked {
+      extras.push("hugo-ok".to_string());
+    }
+    if let Some(ref csha) = r.commit_sha {
+      let short: String = csha.chars().take(7).collect();
+      extras.push(format!("commit={short}"));
+    }
+    let extra_str = if extras.is_empty() {
+      String::new()
+    } else {
+      format!(" [{}]", extras.join(", "))
+    };
+    if let Some(ref err) = r.error {
+      lines.push(format!(
+        "  [{}] {rel} ({br}): ERROR: {err}",
+        r.status.as_str()
+      ));
+    } else {
+      lines.push(format!(
+        "  [{}] {rel} ({br}) {old_s} -> {tgt_s}{extra_str}",
+        r.status.as_str()
+      ));
+    }
+    for w in &r.warnings {
+      lines.push(format!("    warn: {w}"));
+    }
+  }
+  let counts_str: Vec<String> = counts.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
+  let header = format!("Summary: {}", counts_str.join(", "));
+  if lines.is_empty() {
+    header
+  } else {
+    format!("{header}\n{}", lines.join("\n"))
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -2817,5 +3499,197 @@ mod tests {
     let st = git_exec(&work, &["status", "--porcelain"]);
     assert!(st.contains("A  staged_note.txt"));
     assert!(st.contains("M README.md"));
+  }
+
+  #[test]
+  fn test_update_theme_submodules_dry_run_push_and_clean() {
+    let tmp = TempDir::new("theme_rollout");
+    let (theme_work, theme_bare) = init_repo_with_remote(&tmp.path, "theme", "master");
+    let (_content_work, content_bare) = init_repo_with_remote(&tmp.path, "content", "content");
+    let (site1, site1_bare) = init_repo_with_remote(&tmp.path, "site1", "master");
+    let (site2, site2_bare) = init_repo_with_remote(&tmp.path, "site2", "master");
+    let (no_theme_site, _) = init_repo_with_remote(&tmp.path, "no_theme", "master");
+
+    for s in [&site1, &site2] {
+      git_exec(
+        s,
+        &[
+          "submodule",
+          "add",
+          "-b",
+          "master",
+          theme_bare.to_str().unwrap(),
+          DEFAULT_THEME_SUBMODULE_PATH,
+        ],
+      );
+      git_exec(
+        s,
+        &[
+          "submodule",
+          "add",
+          "-b",
+          "content",
+          content_bare.to_str().unwrap(),
+          "content",
+        ],
+      );
+      git_exec(s, &["commit", "-m", "Add submodules"]);
+      git_exec(s, &["push", "origin", "master"]);
+    }
+
+    // Advance theme remote; dirty content submodule & unstaged README in site1
+    fs::write(theme_work.join("bundle.js"), "v2\n").unwrap();
+    git_exec(&theme_work, &["add", "bundle.js"]);
+    git_exec(&theme_work, &["commit", "-m", "Theme v2"]);
+    git_exec(&theme_work, &["push", "origin", "master"]);
+    let target_sha = git_exec(&theme_work, &["rev-parse", "HEAD"]);
+
+    fs::write(site1.join("content").join("dirty.md"), "user edit\n").unwrap();
+    fs::write(site1.join("README.md"), "# unstaged user edit\n").unwrap();
+
+    // Detach site2's theme submodule HEAD to verify detached recovery
+    let old_theme_sha = git_exec(&site2.join(DEFAULT_THEME_SUBMODULE_PATH), &["rev-parse", "HEAD"]);
+    git_exec(&site2.join(DEFAULT_THEME_SUBMODULE_PATH), &["checkout", "--detach", &old_theme_sha]);
+
+    let sites = vec![site1.clone(), site2.clone(), no_theme_site.clone()];
+    let dry_opts = ThemeUpdateOptions {
+      canonical_theme_dir: Some(theme_work.clone()),
+      hugo_check: HugoCheckMode::None,
+      max_workers: 2,
+      ..Default::default()
+    };
+    let dry_res = update_theme_submodules(&tmp.path, &sites, &dry_opts);
+    assert_eq!(
+      dry_res.iter().map(|r| r.status.clone()).collect::<Vec<_>>(),
+      vec![
+        ThemeUpdateStatus::DryRun,
+        ThemeUpdateStatus::DryRun,
+        ThemeUpdateStatus::Skipped
+      ]
+    );
+    assert_eq!(
+      git_exec(&site1.join(DEFAULT_THEME_SUBMODULE_PATH), &["rev-parse", "HEAD"]),
+      old_theme_sha
+    );
+
+    let push_opts = ThemeUpdateOptions {
+      canonical_theme_dir: Some(theme_work.clone()),
+      apply: true,
+      push: true,
+      hugo_check: HugoCheckMode::None,
+      max_workers: 2,
+      ..Default::default()
+    };
+    let push_res = update_theme_submodules(&tmp.path, &sites, &push_opts);
+    assert_eq!(
+      push_res.iter().map(|r| r.status.clone()).collect::<Vec<_>>(),
+      vec![
+        ThemeUpdateStatus::Pushed,
+        ThemeUpdateStatus::Pushed,
+        ThemeUpdateStatus::Skipped
+      ]
+    );
+
+    // Verify theme submodule updated, committed --only, pushed, and user dirt untouched
+    assert_eq!(
+      git_exec(&site1.join(DEFAULT_THEME_SUBMODULE_PATH), &["rev-parse", "HEAD"]),
+      target_sha
+    );
+    assert_eq!(
+      git_exec(&site2.join(DEFAULT_THEME_SUBMODULE_PATH), &["rev-parse", "HEAD"]),
+      target_sha
+    );
+    assert_eq!(
+      git_exec(&site1, &["show", "--name-only", "--pretty=format:", "HEAD"]),
+      DEFAULT_THEME_SUBMODULE_PATH
+    );
+    assert_eq!(
+      git_exec(&site1, &["rev-parse", "HEAD"]),
+      git_exec(&site1_bare, &["rev-parse", "master"])
+    );
+    assert_eq!(
+      git_exec(&site2, &["rev-parse", "HEAD"]),
+      git_exec(&site2_bare, &["rev-parse", "master"])
+    );
+    assert!(site1.join("content").join("dirty.md").exists());
+    assert!(git_exec(&site1, &["status", "--porcelain"]).contains("M README.md"));
+
+    // Second run is Clean
+    let clean_res = update_theme_submodules(&tmp.path, &sites, &push_opts);
+    assert_eq!(
+      clean_res.iter().map(|r| r.status.clone()).collect::<Vec<_>>(),
+      vec![
+        ThemeUpdateStatus::Clean,
+        ThemeUpdateStatus::Clean,
+        ThemeUpdateStatus::Skipped
+      ]
+    );
+  }
+
+  #[test]
+  fn test_update_theme_submodules_safety_and_ff_parent() {
+    let tmp = TempDir::new("theme_safety");
+    let (theme_work, theme_bare) = init_repo_with_remote(&tmp.path, "theme", "master");
+    let (site, site_bare) = init_repo_with_remote(&tmp.path, "site", "master");
+    git_exec(
+      &site,
+      &[
+        "submodule",
+        "add",
+        "-b",
+        "master",
+        theme_bare.to_str().unwrap(),
+        DEFAULT_THEME_SUBMODULE_PATH,
+      ],
+    );
+    git_exec(&site, &["commit", "-m", "Add theme"]);
+    git_exec(&site, &["push", "origin", "master"]);
+
+    // Advance site remote via clone so local site is behind
+    let clone2 = tmp.path.join("site_clone2");
+    git_exec(
+      &tmp.path,
+      &["clone", "-b", "master", site_bare.to_str().unwrap(), clone2.to_str().unwrap()],
+    );
+    fs::write(clone2.join("remote_note.md"), "remote\n").unwrap();
+    git_exec(&clone2, &["add", "remote_note.md"]);
+    git_exec(&clone2, &["commit", "-m", "Remote commit"]);
+    git_exec(&clone2, &["push", "origin", "master"]);
+
+    // Advance theme
+    fs::write(theme_work.join("v2.js"), "v2\n").unwrap();
+    git_exec(&theme_work, &["add", "v2.js"]);
+    git_exec(&theme_work, &["commit", "-m", "v2"]);
+    git_exec(&theme_work, &["push", "origin", "master"]);
+
+    // Staged parent change must refuse
+    fs::write(site.join("staged.txt"), "staged\n").unwrap();
+    git_exec(&site, &["add", "staged.txt"]);
+    let opts = ThemeUpdateOptions {
+      canonical_theme_dir: Some(theme_work.clone()),
+      apply: true,
+      push: true,
+      hugo_check: HugoCheckMode::None,
+      max_workers: 1,
+      ..Default::default()
+    };
+    let res_staged = update_theme_submodules(&tmp.path, &[site.clone()], &opts);
+    assert_eq!(res_staged[0].status, ThemeUpdateStatus::Error);
+    assert!(res_staged[0].error.as_deref().unwrap_or("").contains("staged changes"));
+    git_exec(&site, &["reset", "HEAD", "staged.txt"]);
+    fs::remove_file(site.join("staged.txt")).unwrap();
+
+    // Dirty theme submodule must refuse
+    fs::write(site.join(DEFAULT_THEME_SUBMODULE_PATH).join("dirty.js"), "dirty\n").unwrap();
+    let res_dirty = update_theme_submodules(&tmp.path, &[site.clone()], &opts);
+    assert_eq!(res_dirty[0].status, ThemeUpdateStatus::Error);
+    assert!(res_dirty[0].error.as_deref().unwrap_or("").contains("dirty"));
+    fs::remove_file(site.join(DEFAULT_THEME_SUBMODULE_PATH).join("dirty.js")).unwrap();
+
+    // Now clean: fast-forwards behind parent, updates theme, commits, and pushes
+    let res_ok = update_theme_submodules(&tmp.path, &[site.clone()], &opts);
+    assert_eq!(res_ok[0].status, ThemeUpdateStatus::Pushed);
+    assert!(res_ok[0].fast_forwarded_parent);
+    assert!(site.join("remote_note.md").exists());
   }
 }

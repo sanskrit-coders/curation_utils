@@ -6,10 +6,12 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use curation_utils::github_helper::{
-  audit_workflows, force_site_rebuild, format_sync_summary, format_workflow_audit,
-  format_workflow_upgrade_summary, get_all_repo_paths, get_website_repo_paths, pull_all,
-  push_all_repos, push_all_websites, push_commits_one_by_one, upgrade_workflows, SyncStatus,
-  WorkflowUpgradeStatus, DEFAULT_ACTION_UPGRADES, GIT_BASE,
+  audit_workflows, force_site_rebuild, format_sync_summary, format_theme_update_summary,
+  format_workflow_audit, format_workflow_upgrade_summary, get_all_repo_paths,
+  get_website_repo_paths, pull_all, push_all_repos, push_all_websites, push_commits_one_by_one,
+  update_theme_submodules, upgrade_workflows, HugoCheckMode, SyncStatus, ThemeUpdateOptions,
+  ThemeUpdateStatus, WorkflowUpgradeStatus, DEFAULT_ACTION_UPGRADES, DEFAULT_THEME_SUBMODULE_PATH,
+  GIT_BASE,
 };
 
 #[derive(Parser)]
@@ -75,6 +77,23 @@ struct StatusArgs {
 enum WorkflowScope {
   Websites,
   All,
+}
+
+#[derive(Clone, ValueEnum)]
+enum HugoCheckCli {
+  Default,
+  All,
+  None,
+}
+
+impl From<HugoCheckCli> for HugoCheckMode {
+  fn from(v: HugoCheckCli) -> Self {
+    match v {
+      HugoCheckCli::Default => HugoCheckMode::Default,
+      HugoCheckCli::All => HugoCheckMode::All,
+      HugoCheckCli::None => HugoCheckMode::None,
+    }
+  }
 }
 
 #[derive(Args)]
@@ -154,6 +173,41 @@ enum Commands {
   ForceRebuild {
     #[arg(long, default_value = GIT_BASE)]
     git_base: PathBuf,
+  },
+  /// Roll out theme submodule updates across website repos.
+  UpdateThemeSubmodules {
+    #[command(flatten)]
+    filter: RepoFilterArgs,
+    /// Theme submodule path relative to each site repo
+    #[arg(long, default_value = DEFAULT_THEME_SUBMODULE_PATH)]
+    theme_path: String,
+    /// Target SHA or ref (default: HEAD of canonical notes theme checkout)
+    #[arg(long)]
+    target: Option<String>,
+    /// Canonical theme checkout path (default: <git_base>/vishvAsa/notes/themes/sanskrit-documentation-theme-hugo)
+    #[arg(long)]
+    canonical_theme: Option<PathBuf>,
+    /// Apply submodule updates and commit --only (default: dry-run)
+    #[arg(long)]
+    apply: bool,
+    /// Commit --only and push (implies --apply)
+    #[arg(long)]
+    push: bool,
+    /// Skip git fetch before checking/updating
+    #[arg(long)]
+    no_fetch: bool,
+    /// Allow pushing even if branch already has unpushed commits
+    #[arg(long)]
+    allow_ahead: bool,
+    /// Hugo build spot-check mode before committing
+    #[arg(long, value_enum, default_value_t = HugoCheckCli::Default)]
+    hugo_check: HugoCheckCli,
+    /// Commit message for theme submodule update
+    #[arg(short = 'm', long = "message")]
+    message: Option<String>,
+    /// Max concurrent site workers
+    #[arg(long, default_value_t = 4)]
+    workers: usize,
   },
 }
 
@@ -371,6 +425,45 @@ fn main() -> ExitCode {
       }
     }
     Commands::ForceRebuild { git_base } => force_site_rebuild(Path::new(&git_base)),
+    Commands::UpdateThemeSubmodules {
+      filter,
+      theme_path,
+      target,
+      canonical_theme,
+      apply,
+      push,
+      no_fetch,
+      allow_ahead,
+      hugo_check,
+      message,
+      workers,
+    } => {
+      let groups = opt_slice(&filter.groups);
+      let repos = opt_slice(&filter.repos);
+      let paths = get_website_repo_paths(&filter.git_base, groups, repos, true);
+      let opts = ThemeUpdateOptions {
+        theme_subpath: theme_path,
+        target,
+        canonical_theme_dir: canonical_theme,
+        apply: apply || push,
+        push,
+        fetch: !no_fetch,
+        allow_ahead,
+        hugo_check: hugo_check.into(),
+        commit_message: message,
+        max_workers: workers,
+      };
+      let results = update_theme_submodules(&filter.git_base, &paths, &opts);
+      println!("{}", format_theme_update_summary(&results, &filter.git_base));
+      if results
+        .iter()
+        .any(|r| r.status == ThemeUpdateStatus::Error)
+      {
+        1
+      } else {
+        0
+      }
+    }
   };
   ExitCode::from(code as u8)
 }
