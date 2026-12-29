@@ -1,6 +1,6 @@
 [package]
 name = "curation_utils"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 authors = ["Sanskrit programmers <sanskrit-programmers@googlegroups.com>"]
 description = "Miscellaneous curation scripts: file helpers, Google APIs, social OAuth/MTProto, archive.org, scraping."
