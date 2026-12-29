@@ -10,6 +10,7 @@ use hyper_util::rt::TokioExecutor;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use yup_oauth2::authenticator::Authenticator;
+use yup_oauth2::authenticator_delegate::InstalledFlowDelegate;
 use yup_oauth2::authorized_user::AuthorizedUserSecret;
 use yup_oauth2::{
     self, AuthorizedUserAuthenticator, InstalledFlowAuthenticator, InstalledFlowReturnMethod,
@@ -84,6 +85,52 @@ pub fn is_authorized_user_json(path: &Path) -> bool {
         && val.get("client_secret").is_some()
 }
 
+pub fn is_yup_oauth2_cache_with_scopes(path: &Path, scopes: &[&str]) -> bool {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(Value::Array(entries)) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    let entry_has_token = |entry: &Value| -> bool {
+        let Some(tok) = entry.get("token").and_then(|t| t.as_object()) else {
+            return false;
+        };
+        let has_nonempty = |key: &str| {
+            tok.get(key)
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty())
+        };
+        has_nonempty("refresh_token") || has_nonempty("access_token")
+    };
+    if scopes.is_empty() {
+        return entries.iter().any(entry_has_token);
+    }
+    scopes.iter().all(|req| {
+        entries.iter().any(|entry| {
+            entry_has_token(entry)
+                && entry
+                    .get("scopes")
+                    .and_then(|s| s.as_array())
+                    .is_some_and(|arr| arr.iter().any(|item| item.as_str() == Some(*req)))
+        })
+    })
+}
+
+struct NonInteractiveFlowDelegate;
+
+impl InstalledFlowDelegate for NonInteractiveFlowDelegate {
+    fn present_user_url<'a>(
+        &'a self,
+        _url: &'a str,
+        _need_code: bool,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::result::Result<String, String>> + Send + 'a>> {
+        Box::pin(async {
+            Err("Interactive OAuth consent required; run auth interactively first.".to_string())
+        })
+    }
+}
+
 pub async fn build_authenticator(
     service_account_file: Option<&Path>,
     token_file_path: Option<&Path>,
@@ -141,7 +188,9 @@ pub async fn build_authenticator(
             cs_path.display()
         )));
     }
-    if !interactive {
+    let has_cached_yup = token_file_path
+        .is_some_and(|p| p.exists() && is_yup_oauth2_cache_with_scopes(p, scopes));
+    if !interactive && !has_cached_yup {
         let tok_disp = token_file_path
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "<none>".to_string());
@@ -158,6 +207,9 @@ pub async fn build_authenticator(
         app_secret,
         InstalledFlowReturnMethod::HTTPRedirect,
     );
+    if !interactive {
+        builder = builder.flow_delegate(Box::new(NonInteractiveFlowDelegate));
+    }
     if let Some(tok) = token_file_path {
         if let Some(parent) = tok.parent() {
             std::fs::create_dir_all(parent)?;
@@ -244,5 +296,86 @@ mod tests {
         assert_eq!(built["snippet"]["title"], "Title");
         assert_eq!(built["snippet"]["tags"], serde_json::json!(["a", "b"]));
         assert!(built["snippet"].get("empty").is_none());
+    }
+
+    #[test]
+    fn test_is_yup_oauth2_cache_with_scopes() {
+        let dir = std::env::temp_dir().join(format!("cu_api_helper_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tok_path = dir.join("gmail_tokens.json");
+        let cache = serde_json::json!([
+            {
+                "scopes": ["https://www.googleapis.com/auth/gmail.readonly"],
+                "token": {"access_token": "a1", "refresh_token": "r1"}
+            },
+            {
+                "scopes": ["https://www.googleapis.com/auth/gmail.send"],
+                "token": {"access_token": "a2", "refresh_token": "r2"}
+            }
+        ]);
+        std::fs::write(&tok_path, cache.to_string()).unwrap();
+        assert!(!is_authorized_user_json(&tok_path));
+        assert!(is_yup_oauth2_cache_with_scopes(
+            &tok_path,
+            &[
+                "https://www.googleapis.com/auth/gmail.readonly",
+                "https://www.googleapis.com/auth/gmail.send",
+            ]
+        ));
+        assert!(!is_yup_oauth2_cache_with_scopes(
+            &tok_path,
+            &["https://www.googleapis.com/auth/gmail.modify"]
+        ));
+        assert!(is_yup_oauth2_cache_with_scopes(&tok_path, &[]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_build_authenticator_non_interactive_accepts_yup_cache_and_rejects_missing_scope() {
+        let dir = std::env::temp_dir().join(format!("cu_api_helper_auth_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cs_path = dir.join("client.json");
+        let cs = serde_json::json!({
+            "installed": {
+                "client_id": "cid",
+                "client_secret": "csec",
+                "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+                "token_uri": "https://oauth2.googleapis.com/token",
+                "redirect_uris": ["http://localhost"]
+            }
+        });
+        std::fs::write(&cs_path, cs.to_string()).unwrap();
+
+        let tok_path = dir.join("tokens.json");
+        let cache = serde_json::json!([
+            {
+                "scopes": ["https://www.googleapis.com/auth/gmail.readonly"],
+                "token": {"access_token": "a1", "refresh_token": "r1"}
+            }
+        ]);
+        std::fs::write(&tok_path, cache.to_string()).unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let ok = rt.block_on(build_authenticator(
+            None,
+            Some(&tok_path),
+            Some(&cs_path),
+            &["https://www.googleapis.com/auth/gmail.readonly"],
+            false,
+        ));
+        assert!(ok.is_ok(), "expected cached yup-oauth2 token to succeed non-interactively");
+
+        let err = rt.block_on(build_authenticator(
+            None,
+            Some(&tok_path),
+            Some(&cs_path),
+            &["https://www.googleapis.com/auth/gmail.modify"],
+            false,
+        ));
+        assert!(err.is_err(), "expected missing scope to fail non-interactively");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
