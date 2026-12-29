@@ -40,7 +40,7 @@ pub fn github_org(group: &str) -> &str {
 pub fn website_repos() -> Vec<(&'static str, &'static [&'static str])> {
   vec![
     ("become-hindu", &["become-hindu.github.io"]),
-    ("hindutva", &["hindutva.github.io", "mantra-manuals"]),
+    ("hindutva", &["hindutva.github.io", "mantra-manuals", "xnews"]),
     ("indic-dict", &["indic-dict.github.io"]),
     ("jyotisham", &["jyotisham.github.io"]),
     ("sanskrit", &["sanskrit.github.io"]),
