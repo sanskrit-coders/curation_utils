@@ -249,6 +249,29 @@ def list_dialogs(
     return _core.tg_list_dialogs(creds, query=query, channels_only=channels_only, limit=limit)
 
 
+def audit_user_dms(
+    *,
+    min_msgs: int = 4,
+    sample_limit: int = 20,
+    max_dialogs: int = 0,
+    only_named: bool = True,
+    api_id: int | str | None = None,
+    api_hash: str | None = None,
+    session_file: str | None = None,
+    tokens_toml: str | None = None,
+) -> list[dict[str, Any]]:
+    creds = resolve_credentials(
+        api_id=api_id, api_hash=api_hash, session_file=session_file, tokens_toml=tokens_toml
+    )
+    return _core.tg_audit_user_dms(
+        creds,
+        min_msgs=min_msgs,
+        sample_limit=sample_limit,
+        max_dialogs=max_dialogs,
+        only_named=only_named,
+    )
+
+
 def fetch_messages(
     chat: str,
     *,
@@ -370,6 +393,13 @@ def _build_parser() -> argparse.ArgumentParser:
     dlg_p.add_argument("--limit", type=int, default=100)
     dlg_p.add_argument("--json", action="store_true")
 
+    adms_p = sub.add_parser("audit-dms")
+    adms_p.add_argument("--min-msgs", type=int, default=4)
+    adms_p.add_argument("--sample-limit", type=int, default=20)
+    adms_p.add_argument("--max-dialogs", type=int, default=0)
+    adms_p.add_argument("--include-unnamed", action="store_true")
+    adms_p.add_argument("--json", action="store_true")
+
     msg_p = sub.add_parser("messages")
     msg_p.add_argument("--chat", required=True)
     msg_p.add_argument("--search", default=None)
@@ -465,6 +495,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         for r in rows:
             uname = f"@{r['username']}" if r["username"] else "-"
             print(f"{r['id']}\t{r['kind']}\t{uname}\tunread={r['unread_count']}\t{r['title']}")
+        return 0
+
+    if args.command == "audit-dms":
+        rows = _core.tg_audit_user_dms(
+            creds,
+            min_msgs=args.min_msgs,
+            sample_limit=args.sample_limit,
+            max_dialogs=args.max_dialogs,
+            only_named=not args.include_unnamed,
+        )
+        if args.json:
+            print(json.dumps(rows, ensure_ascii=False, indent=2))
+            return 0
+        for r in rows:
+            uname = f"@{r['username']}" if r["username"] else "-"
+            ph = r["phone"] or "-"
+            print(f"{r['total_msgs']:4d}\t{r['last_message_date'][:10]}\t{r['id']}\t{uname}\t{ph}\t{r['title']}")
         return 0
 
     if args.command == "messages":

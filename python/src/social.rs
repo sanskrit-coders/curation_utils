@@ -726,6 +726,34 @@ pub fn tg_list_dialogs(
 }
 
 #[pyfunction]
+#[pyo3(signature = (creds, min_msgs=4, sample_limit=20, max_dialogs=0, only_named=true))]
+pub fn tg_audit_user_dms(
+    py: Python<'_>,
+    creds: &Bound<'_, PyDict>,
+    min_msgs: usize,
+    sample_limit: usize,
+    max_dialogs: usize,
+    only_named: bool,
+) -> PyResult<Vec<Py<PyAny>>> {
+    let c = creds_from_py(creds)?;
+    let rows = py.detach(|| {
+        curation_utils::social::telegram::audit_user_dms_sync(
+            &c,
+            min_msgs,
+            sample_limit,
+            max_dialogs,
+            only_named,
+        )
+    });
+    let rows = conv(rows)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        out.push(json_map_to_py_dict(py, &r)?.into_py_any(py)?);
+    }
+    Ok(out)
+}
+
+#[pyfunction]
 #[pyo3(signature = (creds, chat, search=None, limit=50, min_id=0, max_id=0, after=None, before=None, pdfs_only=false, media_only=false, extensions=vec![], state_file=None))]
 #[allow(clippy::too_many_arguments)]
 pub fn tg_fetch_messages(

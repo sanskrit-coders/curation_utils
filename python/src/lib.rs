@@ -635,6 +635,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
   m.add_function(wrap_pyfunction!(social::tg_auth, m)?)?;
   m.add_function(wrap_pyfunction!(social::tg_whoami, m)?)?;
   m.add_function(wrap_pyfunction!(social::tg_list_dialogs, m)?)?;
+  m.add_function(wrap_pyfunction!(social::tg_audit_user_dms, m)?)?;
   m.add_function(wrap_pyfunction!(social::tg_fetch_messages, m)?)?;
   m.add_function(wrap_pyfunction!(social::tg_download_documents, m)?)?;
   m.add_function(wrap_pyfunction!(social::tg_send_message, m)?)?;

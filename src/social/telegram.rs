@@ -938,17 +938,171 @@ pub fn list_dialogs_sync(
                 tl::enums::Dialog::Dialog(raw) => raw.unread_count,
                 _ => 0,
             };
+            let last_msg_date = d
+                .last_message
+                .as_ref()
+                .and_then(|m| DateTime::<Utc>::from_timestamp(m.date().as_second(), 0))
+                .map(|dt| dt.to_rfc3339())
+                .unwrap_or_default();
+            let (phone, is_bot, deleted) = match peer {
+                Peer::User(u) => (
+                    u.phone().unwrap_or("").to_string(),
+                    u.is_bot(),
+                    u.deleted(),
+                ),
+                _ => (String::new(), false, false),
+            };
             let mut rec = Map::new();
             rec.insert("id".into(), Value::Number(peer.id().bot_api_dialog_id().unwrap_or(0).into()));
             rec.insert("title".into(), Value::String(title));
             rec.insert("username".into(), Value::String(uname));
             rec.insert("kind".into(), Value::String(kind.into()));
             rec.insert("unread_count".into(), Value::Number(unread.into()));
+            rec.insert("phone".into(), Value::String(phone));
+            rec.insert("is_bot".into(), Value::Bool(is_bot));
+            rec.insert("deleted".into(), Value::Bool(deleted));
+            rec.insert("last_message_date".into(), Value::String(last_msg_date));
             results.push(rec);
             if limit > 0 && results.len() >= limit {
                 break;
             }
         }
+        Ok(results)
+    })
+}
+
+pub fn audit_user_dms_sync(
+    creds: &TelegramCredentials,
+    min_msgs: usize,
+    sample_limit: usize,
+    max_dialogs: usize,
+    only_named: bool,
+) -> Result<Vec<Map<String, Value>>> {
+    let rt = runtime()?;
+    rt.block_on(async {
+        let (client, _) = connect_client(creds).await?;
+        if !client
+            .is_authorized()
+            .await
+            .map_err(|e| tg_err(e.to_string()))?
+        {
+            return Err(tg_err(
+                "Telegram session is not authorized yet. Run `python -m curation_utils.social.telegram auth` first.",
+            ));
+        }
+
+        struct Candidate {
+            id: i64,
+            title: String,
+            username: String,
+            phone: String,
+            last_message_date: String,
+            peer_ref: PeerRef,
+        }
+
+        let mut candidates = Vec::new();
+        let mut dialogs = client.iter_dialogs();
+        while let Some(d) = dialogs
+            .next()
+            .await
+            .map_err(|e| tg_err(format!("iter_dialogs failed: {e}")))?
+        {
+            let peer = d.peer();
+            let Peer::User(u) = peer else {
+                continue;
+            };
+            if u.is_self() || u.is_bot() || u.deleted() || d.last_message.is_none() {
+                continue;
+            }
+            let title = peer.name().unwrap_or("").trim().to_string();
+            let uname = peer.username().unwrap_or("").trim().to_string();
+            if only_named && title.is_empty() && uname.is_empty() {
+                continue;
+            }
+            let Some(peer_ref) = peer.to_ref().await.ok().flatten() else {
+                continue;
+            };
+            let last_message_date = d
+                .last_message
+                .as_ref()
+                .and_then(|m| DateTime::<Utc>::from_timestamp(m.date().as_second(), 0))
+                .map(|dt| dt.to_rfc3339())
+                .unwrap_or_default();
+            candidates.push(Candidate {
+                id: peer.id().bot_api_dialog_id().unwrap_or(0),
+                title,
+                username: uname,
+                phone: u.phone().unwrap_or("").to_string(),
+                last_message_date,
+                peer_ref,
+            });
+            if max_dialogs > 0 && candidates.len() >= max_dialogs {
+                break;
+            }
+        }
+
+        let mut results = Vec::new();
+        let lim = sample_limit.min(100);
+        for (idx, c) in candidates.into_iter().enumerate() {
+            if idx > 0 {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            let mut iter = client.iter_messages(c.peer_ref);
+            let mut msgs = Vec::new();
+            let mut me_sampled = 0usize;
+            let mut peer_sampled = 0usize;
+            let total = if lim > 0 {
+                iter = iter.limit(lim);
+                while let Some(msg) = iter
+                    .next()
+                    .await
+                    .map_err(|e| tg_err(format!("iter_messages({}) failed: {e}", c.id)))?
+                {
+                    let ts = msg.date().as_second();
+                    let dt = DateTime::<Utc>::from_timestamp(ts, 0)
+                        .unwrap_or_else(Utc::now)
+                        .to_rfc3339();
+                    let out = msg.outgoing();
+                    if out {
+                        me_sampled += 1;
+                    } else {
+                        peer_sampled += 1;
+                    }
+                    let mut mrec = Map::new();
+                    mrec.insert("id".into(), Value::Number(msg.id().into()));
+                    mrec.insert("date".into(), Value::String(dt));
+                    mrec.insert("outgoing".into(), Value::Bool(out));
+                    mrec.insert("text".into(), Value::String(msg.text().to_string()));
+                    mrec.insert(
+                        "has_document".into(),
+                        Value::Bool(matches!(msg.media(), Some(Media::Document(_)))),
+                    );
+                    msgs.push(Value::Object(mrec));
+                }
+                iter.total().await.unwrap_or(msgs.len())
+            } else {
+                iter.total().await.unwrap_or(0)
+            };
+            if total < min_msgs {
+                continue;
+            }
+            let mut rec = Map::new();
+            rec.insert("id".into(), Value::Number(c.id.into()));
+            rec.insert("title".into(), Value::String(c.title));
+            rec.insert("username".into(), Value::String(c.username));
+            rec.insert("phone".into(), Value::String(c.phone));
+            rec.insert("total_msgs".into(), Value::Number((total as u64).into()));
+            rec.insert("last_message_date".into(), Value::String(c.last_message_date));
+            rec.insert("me_sampled".into(), Value::Number((me_sampled as u64).into()));
+            rec.insert("peer_sampled".into(), Value::Number((peer_sampled as u64).into()));
+            rec.insert("messages".into(), Value::Array(msgs));
+            results.push(rec);
+        }
+        results.sort_by(|a, b| {
+            let ta = a.get("total_msgs").and_then(|v| v.as_u64()).unwrap_or(0);
+            let tb = b.get("total_msgs").and_then(|v| v.as_u64()).unwrap_or(0);
+            tb.cmp(&ta)
+        });
         Ok(results)
     })
 }
