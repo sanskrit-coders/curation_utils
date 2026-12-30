@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE as B64_URL};
 use base64::Engine;
-use google_gmail1::api::{Message, MessagePart};
+use google_gmail1::api::{
+    BatchModifyMessagesRequest, Message, MessagePart, ModifyMessageRequest, Scope,
+};
 use google_gmail1::Gmail;
 use pulldown_cmark::{Event, Options, Parser};
 use regex::Regex;
@@ -23,6 +25,7 @@ pub const DEFAULT_GOOGLE_KEY: &str =
 pub const DEFAULT_SCOPES: &[&str] = &[
     "https://www.googleapis.com/auth/gmail.readonly",
     "https://www.googleapis.com/auth/gmail.send",
+    "https://www.googleapis.com/auth/gmail.modify",
 ];
 pub const METADATA_HEADERS: &[&str] = &[
     "From",
@@ -634,6 +637,7 @@ pub fn resolve_manifest_recipients(
 
 pub struct GmailClient {
     hub: Gmail<HttpsClientConnector>,
+    auth: yup_oauth2::authenticator::Authenticator<HttpsClientConnector>,
     rt: tokio::runtime::Runtime,
 }
 
@@ -671,8 +675,20 @@ impl GmailClient {
             &scope_refs,
             interactive,
         ))?;
-        let hub = Gmail::new(client, auth);
-        Ok(Self { hub, rt })
+        let hub = Gmail::new(client, auth.clone());
+        Ok(Self { hub, auth, rt })
+    }
+
+    pub fn ensure_scopes(&self, scopes: &[&str]) -> Result<()> {
+        let req_scopes: Vec<&str> = if scopes.is_empty() {
+            DEFAULT_SCOPES.to_vec()
+        } else {
+            scopes.to_vec()
+        };
+        self.rt
+            .block_on(self.auth.token(&req_scopes))
+            .map_err(|e| gmail_err(format!("Gmail OAuth token acquisition failed: {e}")))?;
+        Ok(())
     }
 
     pub fn get_profile(&self, user_id: &str) -> Result<Value> {
@@ -932,6 +948,73 @@ impl GmailClient {
             }
         }
         unreachable!()
+    }
+
+    pub fn modify_message(
+        &self,
+        msg_id: &str,
+        add_label_ids: &[String],
+        remove_label_ids: &[String],
+        user_id: &str,
+    ) -> Result<Value> {
+        let req = ModifyMessageRequest {
+            add_label_ids: (!add_label_ids.is_empty()).then(|| add_label_ids.to_vec()),
+            remove_label_ids: (!remove_label_ids.is_empty()).then(|| remove_label_ids.to_vec()),
+        };
+        let (_, msg) = self
+            .rt
+            .block_on(
+                self.hub
+                    .users()
+                    .messages_modify(req, user_id, msg_id)
+                    .clear_scopes()
+                    .add_scope(Scope::Modify)
+                    .doit(),
+            )
+            .map_err(|e| gmail_err(format!("Gmail messages.modify failed: {e}")))?;
+        serde_json::to_value(msg).map_err(|e| gmail_err(e.to_string()))
+    }
+
+    pub fn batch_modify_messages(
+        &self,
+        msg_ids: &[String],
+        add_label_ids: &[String],
+        remove_label_ids: &[String],
+        user_id: &str,
+    ) -> Result<usize> {
+        let clean_ids: Vec<String> = msg_ids
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if clean_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut modified = 0usize;
+        for chunk in clean_ids.chunks(1000) {
+            let req = BatchModifyMessagesRequest {
+                ids: Some(chunk.to_vec()),
+                add_label_ids: (!add_label_ids.is_empty()).then(|| add_label_ids.to_vec()),
+                remove_label_ids: (!remove_label_ids.is_empty())
+                    .then(|| remove_label_ids.to_vec()),
+            };
+            self.rt
+                .block_on(
+                    self.hub
+                        .users()
+                        .messages_batch_modify(req, user_id)
+                        .clear_scopes()
+                        .add_scope(Scope::Modify)
+                        .doit(),
+                )
+                .map_err(|e| gmail_err(format!("Gmail messages.batchModify failed: {e}")))?;
+            modified += chunk.len();
+        }
+        Ok(modified)
+    }
+
+    pub fn mark_messages_read(&self, msg_ids: &[String], user_id: &str) -> Result<usize> {
+        self.batch_modify_messages(msg_ids, &[], &["UNREAD".to_string()], user_id)
     }
 }
 

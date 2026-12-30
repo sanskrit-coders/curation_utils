@@ -21,6 +21,7 @@ DEFAULT_GOOGLE_KEY = os.path.expanduser(
 DEFAULT_SCOPES = (
     "https://www.googleapis.com/auth/gmail.readonly",
     "https://www.googleapis.com/auth/gmail.send",
+    "https://www.googleapis.com/auth/gmail.modify",
 )
 DEFAULT_GMAIL_FONT_SIZE = "large"
 
@@ -138,6 +139,19 @@ class _RustGmailService:
         label_ids = [str(x) for x in lids] if isinstance(lids, (list, tuple)) else None
         return type("_Call", (), {"execute": lambda _s: core.send_raw(raw, thread_id=tid, user_id=userId, label_ids=label_ids)})()
 
+    def modify(self, userId: str = "me", id: str = "", body: Mapping[str, Any] | None = None):
+        core = self._core
+        add_ids = [str(x) for x in ((body or {}).get("addLabelIds") or ())]
+        rem_ids = [str(x) for x in ((body or {}).get("removeLabelIds") or ())]
+        return type("_Call", (), {"execute": lambda _s: core.modify_message(id, add_label_ids=add_ids, remove_label_ids=rem_ids, user_id=userId)})()
+
+    def batchModify(self, userId: str = "me", body: Mapping[str, Any] | None = None):  # noqa: N802
+        core = self._core
+        msg_ids = [str(x) for x in ((body or {}).get("ids") or ())]
+        add_ids = [str(x) for x in ((body or {}).get("addLabelIds") or ())]
+        rem_ids = [str(x) for x in ((body or {}).get("removeLabelIds") or ())]
+        return type("_Call", (), {"execute": lambda _s: {"modified": core.batch_modify_messages(msg_ids, add_label_ids=add_ids, remove_label_ids=rem_ids, user_id=userId)}})()
+
 
 def build_service(
     google_key: str | os.PathLike[str] | None = None,
@@ -171,6 +185,50 @@ def get_attachment(service, msg_id: str, attachment_id: str, user_id: str = "me"
         return service._core.get_attachment(msg_id, attachment_id, user_id=user_id)
     resp = service.users().messages().attachments().get(userId=user_id, messageId=msg_id, id=attachment_id).execute()
     return base64.urlsafe_b64decode(resp.get("data", ""))
+
+
+def modify_message_labels(
+    service,
+    msg_id: str,
+    *,
+    add_label_ids: Sequence[str] = (),
+    remove_label_ids: Sequence[str] = (),
+    user_id: str = "me",
+) -> dict[str, Any]:
+    if isinstance(service, _RustGmailService):
+        return service._core.modify_message(
+            msg_id,
+            add_label_ids=list(add_label_ids),
+            remove_label_ids=list(remove_label_ids),
+            user_id=user_id,
+        )
+    body = {
+        "addLabelIds": list(add_label_ids),
+        "removeLabelIds": list(remove_label_ids),
+    }
+    return service.users().messages().modify(userId=user_id, id=msg_id, body=body).execute()
+
+
+def mark_as_read(service, message_ids: Sequence[str], user_id: str = "me") -> int:
+    clean_ids = [str(mid).strip() for mid in message_ids if str(mid).strip()]
+    if not clean_ids:
+        return 0
+    if isinstance(service, _RustGmailService):
+        return service._core.batch_modify_messages(
+            clean_ids,
+            add_label_ids=[],
+            remove_label_ids=["UNREAD"],
+            user_id=user_id,
+        )
+    modified = 0
+    for start in range(0, len(clean_ids), 1000):
+        chunk = clean_ids[start : start + 1000]
+        service.users().messages().batchModify(
+            userId=user_id,
+            body={"ids": chunk, "removeLabelIds": ["UNREAD"]},
+        ).execute()
+        modified += len(chunk)
+    return modified
 
 
 def list_threads(
@@ -463,6 +521,12 @@ def _build_parser() -> argparse.ArgumentParser:
     latest_p.add_argument("--q", required=True, help="Gmail search query")
     latest_p.add_argument("--limit", type=int, default=5, help="Maximum messages to display")
 
+    mark_read_p = sub.add_parser("mark-read", help="Mark matching or specified messages as read (remove UNREAD)")
+    mark_read_p.add_argument("--q", default=None, help="Gmail search query for messages to mark as read")
+    mark_read_p.add_argument("--id", action="append", dest="ids", default=[], help="Explicit Gmail message ID (repeatable)")
+    mark_read_p.add_argument("--limit", type=int, default=50, help="Maximum messages to fetch for --q")
+    mark_read_p.add_argument("--dry-run", action="store_true", help="List matching messages without modifying labels")
+
     send_p = sub.add_parser("send", help="Send a new email or reply under the latest matching thread")
     send_p.add_argument("--to", required=True, help="Recipient email address(es)")
     send_p.add_argument("--subject", default=None, help="Email subject (optional with --reply-query)")
@@ -536,11 +600,45 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     if args.command == "auth":
+        if isinstance(service, _RustGmailService):
+            service._core.ensure_scopes(list(DEFAULT_SCOPES))
         profile = service.users().getProfile(userId="me").execute()
         print(
             f"Authenticated Gmail account: {profile.get('emailAddress')} "
-            f"(token: {args.token_file or default_token_file(args.google_key)})"
+            f"(token: {args.token_file or default_token_file(args.google_key)}, scopes: {', '.join(DEFAULT_SCOPES)})"
         )
+        return 0
+
+    if args.command == "mark-read":
+        if not args.q and not args.ids:
+            parser.error("mark-read requires --q and/or --id")
+        matched = list_messages(service, query=args.q, max_results=args.limit) if args.q else []
+        seen_ids: set[str] = set()
+        target_ids: list[str] = []
+        for item in matched:
+            mid = str(item.get("id") or "").strip()
+            if mid and mid not in seen_ids:
+                seen_ids.add(mid)
+                target_ids.append(mid)
+        for mid in args.ids:
+            mid_s = str(mid).strip()
+            if mid_s and mid_s not in seen_ids:
+                seen_ids.add(mid_s)
+                target_ids.append(mid_s)
+        if not target_ids:
+            print("No matching messages.")
+            return 0
+        if args.dry_run:
+            print(f"=== DRY RUN (would mark {len(target_ids)} message(s) as read) ===")
+            for item in matched:
+                print(f"- id={item.get('id')} | Date={item.get('date', '')} | Subject={item.get('subject', '')}")
+            for mid in args.ids:
+                mid_s = str(mid).strip()
+                if mid_s and all(str(m.get("id") or "").strip() != mid_s for m in matched):
+                    print(f"- id={mid_s}")
+            return 0
+        count = mark_as_read(service, target_ids)
+        print(f"Marked {count} message(s) as read.")
         return 0
 
     if args.command == "latest":

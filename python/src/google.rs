@@ -495,4 +495,50 @@ impl GmailServiceCore {
         ))?;
         json_to_py(py, &val)
     }
+
+    #[pyo3(signature = (scopes=None))]
+    fn ensure_scopes(&self, scopes: Option<Vec<String>>) -> PyResult<()> {
+        let guard = self.inner.lock().unwrap();
+        let refs: Vec<&str> = match scopes.as_ref() {
+            Some(v) => v.iter().map(String::as_str).collect(),
+            None => Vec::new(),
+        };
+        conv(guard.ensure_scopes(&refs))
+    }
+
+    #[pyo3(signature = (msg_id, add_label_ids=None, remove_label_ids=None, user_id="me"))]
+    fn modify_message(
+        &self,
+        py: Python<'_>,
+        msg_id: &str,
+        add_label_ids: Option<Vec<String>>,
+        remove_label_ids: Option<Vec<String>>,
+        user_id: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let guard = self.inner.lock().unwrap();
+        let val = conv(guard.modify_message(
+            msg_id,
+            &add_label_ids.unwrap_or_default(),
+            &remove_label_ids.unwrap_or_default(),
+            user_id,
+        ))?;
+        json_to_py(py, &val)
+    }
+
+    #[pyo3(signature = (msg_ids, add_label_ids=None, remove_label_ids=None, user_id="me"))]
+    fn batch_modify_messages(
+        &self,
+        msg_ids: Vec<String>,
+        add_label_ids: Option<Vec<String>>,
+        remove_label_ids: Option<Vec<String>>,
+        user_id: &str,
+    ) -> PyResult<usize> {
+        let guard = self.inner.lock().unwrap();
+        conv(guard.batch_modify_messages(
+            &msg_ids,
+            &add_label_ids.unwrap_or_default(),
+            &remove_label_ids.unwrap_or_default(),
+            user_id,
+        ))
+    }
 }

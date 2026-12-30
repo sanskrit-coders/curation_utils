@@ -364,3 +364,37 @@ def test_get_thread_messages_include_body_flag():
     assert "body" not in meta[0]
     assert full[0]["body"] == "नमस्ते"
     assert full[0]["body_format"] == "plain"
+
+
+def test_mark_as_read_and_cli(monkeypatch, capsys):
+    batch_calls = []
+
+    class FakeCore:
+        def list_messages(self, query, max_results=5, user_id="me"):
+            assert query == "is:unread label:ci"
+            assert max_results == 10
+            return [
+                {"id": "m1", "date": "2026-12-30", "subject": "CI failed 1"},
+                {"id": "m2", "date": "2026-12-30", "subject": "CI failed 2"},
+            ]
+
+        def batch_modify_messages(self, msg_ids, add_label_ids=None, remove_label_ids=None, user_id="me"):
+            batch_calls.append((list(msg_ids), list(add_label_ids or []), list(remove_label_ids or []), user_id))
+            return len(msg_ids)
+
+    svc = gmail._RustGmailService(FakeCore())
+    monkeypatch.setattr(gmail, "build_service", lambda **kwargs: svc)
+
+    rc_dry = gmail.main(["mark-read", "--q", "is:unread label:ci", "--limit", "10", "--id", "m3", "--dry-run"])
+    assert rc_dry == 0
+    out_dry = capsys.readouterr().out
+    assert "would mark 3 message(s) as read" in out_dry
+    assert "CI failed 1" in out_dry
+    assert "- id=m3" in out_dry
+    assert batch_calls == []
+
+    rc_live = gmail.main(["mark-read", "--q", "is:unread label:ci", "--limit", "10", "--id", "m2", "--id", "m3"])
+    assert rc_live == 0
+    assert "Marked 3 message(s) as read." in capsys.readouterr().out
+    assert batch_calls == [(["m1", "m2", "m3"], [], ["UNREAD"], "me")]
+
