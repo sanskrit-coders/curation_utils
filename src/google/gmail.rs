@@ -1018,6 +1018,160 @@ impl GmailClient {
     }
 }
 
+pub fn parse_ci_failure_subject(subject: &str) -> Option<(String, String, String)> {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(
+            r"^\[([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\]\s+Run failed:\s+(.+?)\s+-\s+([^\s(]+)\s+\([0-9a-fA-F]+\)\s*$",
+        )
+        .unwrap()
+    });
+    let caps = re.captures(subject.trim())?;
+    Some((
+        caps[1].to_string(),
+        caps[2].trim().to_string(),
+        caps[3].trim().to_string(),
+    ))
+}
+
+pub fn is_github_workflow_fixed(repo: &str, workflow: &str, branch: &str) -> (bool, String) {
+    let out = std::process::Command::new("gh")
+        .args([
+            "run",
+            "list",
+            "-R",
+            repo,
+            "--branch",
+            branch,
+            "--limit",
+            "20",
+            "--json",
+            "workflowName,status,conclusion,databaseId,url",
+        ])
+        .output();
+    let output = match out {
+        Ok(o) => o,
+        Err(e) => return (false, format!("gh_spawn_error:{e}")),
+    };
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return (
+            false,
+            format!(
+                "gh_error:{}",
+                if err.is_empty() {
+                    output.status.code().unwrap_or(-1).to_string()
+                } else {
+                    err
+                }
+            ),
+        );
+    }
+    let runs: Vec<Value> = match serde_json::from_slice(&output.stdout) {
+        Ok(v) => v,
+        Err(e) => return (false, format!("gh_json_error:{e}")),
+    };
+    for run in runs {
+        let wf = run.get("workflowName").and_then(Value::as_str).unwrap_or("");
+        let status = run.get("status").and_then(Value::as_str).unwrap_or("");
+        if wf == workflow && status == "completed" {
+            let conclusion = run
+                .get("conclusion")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let id = run
+                .get("databaseId")
+                .and_then(Value::as_i64)
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "?".to_string());
+            return (conclusion == "success", format!("{conclusion} (run {id})"));
+        }
+    }
+    (false, "no_completed_run".to_string())
+}
+
+pub fn clear_fixed_ci_emails_with<F, M>(
+    msgs: &[BTreeMap<String, String>],
+    dry_run: bool,
+    mut check_fn: F,
+    mut mark_fn: M,
+) -> Result<Value>
+where
+    F: FnMut(&str, &str, &str) -> (bool, String),
+    M: FnMut(&[String]) -> Result<usize>,
+{
+    if msgs.is_empty() {
+        return Ok(serde_json::json!({
+            "unread": 0,
+            "dry_run": dry_run,
+            "would_mark_read": 0,
+            "marked_read": 0,
+            "unparsed": [],
+            "checked": [],
+        }));
+    }
+    let mut grouped: BTreeMap<(String, String, String), Vec<String>> = BTreeMap::new();
+    let mut unparsed: Vec<String> = Vec::new();
+    for msg in msgs {
+        let subj = msg.get("subject").map(String::as_str).unwrap_or("");
+        let Some((repo, workflow, branch)) = parse_ci_failure_subject(subj) else {
+            unparsed.push(subj.to_string());
+            continue;
+        };
+        let entry = grouped.entry((repo, workflow, branch)).or_default();
+        if let Some(id) = msg.get("id").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            entry.push(id.to_string());
+        }
+    }
+
+    let mut to_mark: Vec<String> = Vec::new();
+    let mut checked: Vec<Value> = Vec::with_capacity(grouped.len());
+    for ((repo, workflow, branch), ids) in grouped {
+        let (fixed, detail) = check_fn(&repo, &workflow, &branch);
+        checked.push(serde_json::json!({
+            "repo": repo,
+            "workflow": workflow,
+            "branch": branch,
+            "count": ids.len(),
+            "fixed": fixed,
+            "detail": detail,
+        }));
+        if fixed {
+            to_mark.extend(ids);
+        }
+    }
+
+    let marked_read = if !to_mark.is_empty() && !dry_run {
+        mark_fn(&to_mark)?
+    } else {
+        0
+    };
+
+    Ok(serde_json::json!({
+        "unread": msgs.len(),
+        "dry_run": dry_run,
+        "would_mark_read": to_mark.len(),
+        "marked_read": marked_read,
+        "unparsed": unparsed,
+        "checked": checked,
+    }))
+}
+
+pub fn clear_fixed_ci_emails(
+    client: &GmailClient,
+    limit: u32,
+    dry_run: bool,
+    user_id: &str,
+) -> Result<Value> {
+    let msgs = client.list_messages("is:unread \"Run failed\"", limit, user_id)?;
+    clear_fixed_ci_emails_with(
+        &msgs,
+        dry_run,
+        is_github_workflow_fixed,
+        |ids| client.mark_messages_read(ids, user_id),
+    )
+}
+
 fn summarize_full_api_message(msg: &Message) -> BTreeMap<String, String> {
     let mut out = summarize_api_message(msg);
     let (body, body_format) = msg
@@ -1234,5 +1388,72 @@ mod tests {
         let (b2, fmt2) = extract_gmail_body(&html_only);
         assert_eq!(fmt2, "html");
         assert_eq!(b2, "<p>नमस्ते</p>");
+    }
+
+    #[test]
+    fn test_parse_ci_failure_subject_and_clear_fixed_ci_emails() {
+        assert_eq!(
+            parse_ci_failure_subject("[sanskrit-coders/doc_curation] Run failed: Rust CI - master (8ac9430)"),
+            Some(("sanskrit-coders/doc_curation".into(), "Rust CI".into(), "master".into()))
+        );
+        assert_eq!(
+            parse_ci_failure_subject("[vishvAsa/rahaShTippanyaH] Run failed: Build Hugo site - content (4a1581a)"),
+            Some(("vishvAsa/rahaShTippanyaH".into(), "Build Hugo site".into(), "content".into()))
+        );
+        assert_eq!(parse_ci_failure_subject("Re: unrelated"), None);
+
+        let msgs = vec![
+            BTreeMap::from([
+                ("id".into(), "m1".into()),
+                ("subject".into(), "[sanskrit-coders/doc_curation] Run failed: Rust CI - master (8ac9430)".into()),
+            ]),
+            BTreeMap::from([
+                ("id".into(), "m2".into()),
+                ("subject".into(), "[sanskrit-coders/doc_curation] Run failed: Rust CI - master (75fe04c)".into()),
+            ]),
+            BTreeMap::from([
+                ("id".into(), "m3".into()),
+                ("subject".into(), "[indic-transliteration/manipravaalifier] Run failed: CI - main (beb2365)".into()),
+            ]),
+            BTreeMap::from([
+                ("id".into(), "m4".into()),
+                ("subject".into(), "Unrelated Run failed notice".into()),
+            ]),
+        ];
+
+        let mut check_calls = 0usize;
+        let mut marked_ids: Vec<String> = Vec::new();
+        let dry = clear_fixed_ci_emails_with(
+            &msgs,
+            true,
+            |repo, wf, br| {
+                check_calls += 1;
+                (repo == "sanskrit-coders/doc_curation" && wf == "Rust CI" && br == "master", "ok".into())
+            },
+            |ids| {
+                marked_ids.extend(ids.iter().cloned());
+                Ok(ids.len())
+            },
+        )
+        .unwrap();
+        assert_eq!(check_calls, 2);
+        assert_eq!(dry["would_mark_read"], 2);
+        assert_eq!(dry["marked_read"], 0);
+        assert!(marked_ids.is_empty());
+
+        let live = clear_fixed_ci_emails_with(
+            &msgs,
+            false,
+            |repo, _, _| (repo == "sanskrit-coders/doc_curation", "success".into()),
+            |ids| {
+                marked_ids.extend(ids.iter().cloned());
+                Ok(ids.len())
+            },
+        )
+        .unwrap();
+        assert_eq!(live["would_mark_read"], 2);
+        assert_eq!(live["marked_read"], 2);
+        assert_eq!(marked_ids, vec!["m1", "m2"]);
+        assert_eq!(live["unparsed"], serde_json::json!(["Unrelated Run failed notice"]));
     }
 }

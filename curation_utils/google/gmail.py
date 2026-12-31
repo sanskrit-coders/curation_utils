@@ -231,6 +231,18 @@ def mark_as_read(service, message_ids: Sequence[str], user_id: str = "me") -> in
     return modified
 
 
+def clear_fixed_ci_emails(
+    service,
+    *,
+    limit: int = 50,
+    dry_run: bool = False,
+    user_id: str = "me",
+) -> dict[str, Any]:
+    if isinstance(service, _RustGmailService):
+        return service._core.clear_fixed_ci_emails(limit=limit, dry_run=dry_run, user_id=user_id)
+    raise TypeError("clear_fixed_ci_emails requires _RustGmailService")
+
+
 def list_threads(
     service,
     query: str,
@@ -527,6 +539,10 @@ def _build_parser() -> argparse.ArgumentParser:
     mark_read_p.add_argument("--limit", type=int, default=50, help="Maximum messages to fetch for --q")
     mark_read_p.add_argument("--dry-run", action="store_true", help="List matching messages without modifying labels")
 
+    clear_ci_p = sub.add_parser("clear-fixed-ci", help="Mark unread GitHub Actions breakage emails as read if the latest run succeeded")
+    clear_ci_p.add_argument("--limit", type=int, default=50, help="Maximum unread failure emails to inspect")
+    clear_ci_p.add_argument("--dry-run", action="store_true", help="Check workflow status without modifying Gmail labels")
+
     send_p = sub.add_parser("send", help="Send a new email or reply under the latest matching thread")
     send_p.add_argument("--to", required=True, help="Recipient email address(es)")
     send_p.add_argument("--subject", default=None, help="Email subject (optional with --reply-query)")
@@ -639,6 +655,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         count = mark_as_read(service, target_ids)
         print(f"Marked {count} message(s) as read.")
+        return 0
+
+    if args.command == "clear-fixed-ci":
+        report = clear_fixed_ci_emails(service, limit=args.limit, dry_run=args.dry_run)
+        print(json.dumps(report, ensure_ascii=False))
         return 0
 
     if args.command == "latest":

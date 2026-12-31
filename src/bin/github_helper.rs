@@ -209,6 +209,21 @@ enum Commands {
     #[arg(long, default_value_t = 4)]
     workers: usize,
   },
+  /// Mark unread GitHub Actions breakage emails as read if the latest completed run succeeded.
+  ClearFixedCiEmails {
+    /// Maximum unread failure emails to inspect
+    #[arg(long, default_value_t = 50)]
+    limit: u32,
+    /// Check workflow status without modifying Gmail labels
+    #[arg(long)]
+    dry_run: bool,
+    /// Path to OAuth client-secrets JSON
+    #[arg(long)]
+    google_key: Option<String>,
+    /// Path to OAuth token JSON cache
+    #[arg(long)]
+    token_file: Option<String>,
+  },
 }
 
 fn opt_slice(v: &[String]) -> Option<&[String]> {
@@ -462,6 +477,31 @@ fn main() -> ExitCode {
         1
       } else {
         0
+      }
+    }
+    Commands::ClearFixedCiEmails {
+      limit,
+      dry_run,
+      google_key,
+      token_file,
+    } => {
+      match curation_utils::google::gmail::GmailClient::connect(
+        google_key.as_deref(),
+        token_file.as_deref(),
+        None,
+        false,
+      )
+      .and_then(|client| {
+        curation_utils::google::gmail::clear_fixed_ci_emails(&client, limit, dry_run, "me")
+      }) {
+        Ok(report) => {
+          println!("{report}");
+          0
+        }
+        Err(e) => {
+          eprintln!("clear-fixed-ci-emails failed: {e}");
+          1
+        }
       }
     }
   };

@@ -398,3 +398,23 @@ def test_mark_as_read_and_cli(monkeypatch, capsys):
     assert "Marked 3 message(s) as read." in capsys.readouterr().out
     assert batch_calls == [(["m1", "m2", "m3"], [], ["UNREAD"], "me")]
 
+
+def test_clear_fixed_ci_cli(monkeypatch, capsys):
+    import json
+
+    calls = []
+
+    class FakeCore:
+        def clear_fixed_ci_emails(self, limit=50, dry_run=False, user_id="me"):
+            calls.append((limit, dry_run, user_id))
+            return {"unread": 1, "dry_run": dry_run, "would_mark_read": 1, "marked_read": 0 if dry_run else 1}
+
+    svc = gmail._RustGmailService(FakeCore())
+    monkeypatch.setattr(gmail, "build_service", lambda **kwargs: svc)
+
+    rc = gmail.main(["clear-fixed-ci", "--limit", "25", "--dry-run"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["dry_run"] is True and out["would_mark_read"] == 1
+    assert calls == [(25, True, "me")]
+

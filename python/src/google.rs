@@ -541,4 +541,19 @@ impl GmailServiceCore {
             user_id,
         ))
     }
+
+    #[pyo3(signature = (limit=50, dry_run=false, user_id="me"))]
+    fn clear_fixed_ci_emails(
+        &self,
+        py: Python<'_>,
+        limit: u32,
+        dry_run: bool,
+        user_id: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let guard = self.inner.lock().unwrap();
+        let val = conv(curation_utils::google::gmail::clear_fixed_ci_emails(
+            &guard, limit, dry_run, user_id,
+        ))?;
+        json_to_py(py, &val)
+    }
 }
