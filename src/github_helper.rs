@@ -53,7 +53,6 @@ pub fn website_repos() -> Vec<(&'static str, &'static [&'static str])> {
         "AgamaH_brAhmaH",
         "AgamaH_shaivaH",
         "AgamaH_vaiShNavaH",
-        "agnirahas.bitbucket.org",
         "bhAShAntaram",
         "devaH",
         "dyugangaa",
