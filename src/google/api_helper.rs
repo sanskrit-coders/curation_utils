@@ -131,6 +131,67 @@ impl InstalledFlowDelegate for NonInteractiveFlowDelegate {
     }
 }
 
+pub const DEFAULT_PERSONAL_TOKEN_REL: &str =
+    "~/gitland/vvasuki-git/sysconf/kunchikA/google/proofing/personal_tokens.json";
+pub const ALL_PERSONAL_SCOPES: &[&str] = &[
+    "https://www.googleapis.com/auth/drive",
+    "https://www.googleapis.com/auth/gmail.readonly",
+    "https://www.googleapis.com/auth/gmail.send",
+    "https://www.googleapis.com/auth/gmail.modify",
+    "https://www.googleapis.com/auth/youtube.force-ssl",
+    "https://www.googleapis.com/auth/calendar",
+    "https://www.googleapis.com/auth/contacts.readonly",
+    "https://www.googleapis.com/auth/webmasters",
+    "https://www.googleapis.com/auth/siteverification",
+];
+
+fn expand_tilde_local(path: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(path)
+}
+
+fn try_authorized_user_path(tok_path: &Path, scopes: &[&str]) -> Option<AuthorizedUserSecret> {
+    if !tok_path.exists() || !is_authorized_user_json(tok_path) {
+        return None;
+    }
+    let raw = std::fs::read_to_string(tok_path).ok()?;
+    let mut val: Value = serde_json::from_str(&raw).ok()?;
+    let has_required_scopes = match val.get("scopes").and_then(|s| s.as_array()) {
+        Some(arr) if !scopes.is_empty() => {
+            let cached: Vec<&str> = arr.iter().filter_map(|x| x.as_str()).collect();
+            scopes.iter().all(|req| cached.contains(req))
+        }
+        _ => true,
+    };
+    if !has_required_scopes {
+        return None;
+    }
+    if let Some(obj) = val.as_object_mut() {
+        obj.entry("type".to_string())
+            .or_insert_with(|| Value::String("authorized_user".to_string()));
+    }
+    serde_json::from_value(val).ok()
+}
+
+fn personal_token_candidates(token_file_path: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(v) = std::env::var("GOOGLE_PERSONAL_TOKEN_PATH") {
+        let t = v.trim();
+        if !t.is_empty() {
+            out.push(expand_tilde_local(t));
+        }
+    }
+    if let Some(p) = token_file_path.and_then(|t| t.parent()) {
+        out.push(p.join("personal_tokens.json"));
+    }
+    out.push(expand_tilde_local(DEFAULT_PERSONAL_TOKEN_REL));
+    out
+}
+
 pub async fn build_authenticator(
     service_account_file: Option<&Path>,
     token_file_path: Option<&Path>,
@@ -153,24 +214,17 @@ pub async fn build_authenticator(
     }
 
     if let Some(tok_path) = token_file_path {
-        if tok_path.exists() && is_authorized_user_json(tok_path) {
-            let raw = std::fs::read_to_string(tok_path)?;
-            let mut val: Value = serde_json::from_str(&raw)
-                .map_err(|e| auth_err(format!("Invalid token JSON {}: {e}", tok_path.display())))?;
-            let has_required_scopes = match val.get("scopes").and_then(|s| s.as_array()) {
-                Some(arr) if !scopes.is_empty() => {
-                    let cached: Vec<&str> = arr.iter().filter_map(|x| x.as_str()).collect();
-                    scopes.iter().all(|req| cached.contains(req))
-                }
-                _ => true,
-            };
-            if has_required_scopes {
-                if let Some(obj) = val.as_object_mut() {
-                    obj.entry("type".to_string())
-                        .or_insert_with(|| Value::String("authorized_user".to_string()));
-                }
-                let secret: AuthorizedUserSecret = serde_json::from_value(val)
-                    .map_err(|e| auth_err(format!("Invalid authorized_user JSON: {e}")))?;
+        if let Some(secret) = try_authorized_user_path(tok_path, scopes) {
+            return AuthorizedUserAuthenticator::builder(secret)
+                .build()
+                .await
+                .map_err(|e| auth_err(format!("AuthorizedUser auth failed: {e}")));
+        }
+    }
+
+    for cand in personal_token_candidates(token_file_path) {
+        if Some(cand.as_path()) != token_file_path {
+            if let Some(secret) = try_authorized_user_path(&cand, scopes) {
                 return AuthorizedUserAuthenticator::builder(secret)
                     .build()
                     .await
