@@ -667,9 +667,10 @@ fn collect_repo_paths_from_list(
 
   for scan_group in scan_groups {
     let scan_dir = git_base.join(scan_group);
+    let top_group = scan_group.split('/').next().unwrap_or(*scan_group);
     let allowed = group_filter
       .as_ref()
-      .map_or(true, |gf| gf.contains(*scan_group));
+      .map_or(true, |gf| gf.contains(*scan_group) || gf.contains(top_group));
     if scan_dir.is_dir() && allowed {
       if let Ok(rd) = fs::read_dir(&scan_dir) {
         let mut entries: Vec<String> = rd
@@ -761,6 +762,8 @@ pub fn get_all_repo_paths(
   if include_vvasuki_git_scan {
     scan.push("vvasuki-git");
   }
+  scan.push("hindu-comm/podcasts");
+  scan.push("hindu-comm/mail_stream");
   collect_repo_paths_from_list(&combined, git_base, groups, repos, &scan)
 }
 
