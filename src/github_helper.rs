@@ -75,6 +75,7 @@ pub fn website_repos() -> Vec<(&'static str, &'static [&'static str])> {
         "purANam",
         "purANam_vaiShNavam",
         "rahaShTippanyaH",
+        "rAmAnujIya-kAvyam",
         "rAmAnujIyam",
         "rAmAyaNam",
         "sanskrit",
